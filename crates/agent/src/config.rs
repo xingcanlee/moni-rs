@@ -6,13 +6,13 @@ use clap::Parser;
 #[command(version, about = "moni-rs VPS agent")]
 pub struct Config {
     /// Hub endpoint, e.g. wss://moni.example.workers.dev/ws/agent
-    #[arg(long, env = "MONI_SERVER")]
+    #[arg(long, env = "MONI_SERVER", value_parser = endpoint)]
     pub server: String,
     /// Agent token
     #[arg(long, env = "MONI_TOKEN", hide_env_values = true)]
     pub token: String,
-    /// Preferred report interval in seconds; Hub Welcome overrides this value
-    #[arg(long, env = "MONI_INTERVAL", default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+    /// Legacy option accepted for existing installations. The Hub sets both intervals.
+    #[arg(long, env = "MONI_INTERVAL", hide = true, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
     pub interval: u32,
     /// Interface allowlist, overriding virtual-interface filtering
     #[arg(long, env = "MONI_IFACES", value_delimiter = ',', value_parser = list_item)]
@@ -65,6 +65,21 @@ fn country(value: &str) -> Result<Country, String> {
     }
 }
 
+fn endpoint(value: &str) -> Result<String, String> {
+    use tokio_tungstenite::tungstenite::http::Uri;
+    let uri = value.parse::<Uri>().map_err(|_| "invalid Hub URL")?;
+    let host = uri.host().ok_or("missing Hub hostname")?;
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !(value.starts_with("wss://") || local && value.starts_with("ws://")) {
+        return Err("use wss:// for remote servers".into());
+    }
+    Ok(value.to_owned())
+}
+
 fn update_repo(value: &str) -> Result<String, String> {
     moni_protocol::release::valid_repo(value)
         .then(|| value.to_owned())
@@ -83,6 +98,24 @@ fn list_item(value: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_requires_tls() {
+        for value in [
+            "ws://localhost:8787/ws/agent",
+            "ws://[::1]:8787/ws/agent",
+            "wss://host/ws/agent",
+        ] {
+            assert!(endpoint(value).is_ok());
+        }
+        for value in [
+            "ws://host/ws/agent",
+            "ws://localhost.example/ws/agent",
+            "ws://localhost@host/ws/agent",
+        ] {
+            assert!(endpoint(value).is_err());
+        }
+    }
 
     #[test]
     fn parses_allowlists_and_rejects_zero_limits() {

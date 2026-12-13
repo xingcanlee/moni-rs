@@ -14,11 +14,11 @@ A VPS monitor written in Rust that runs entirely on the **Cloudflare free tier**
 
 - **No cost and nothing to operate**: the back end is a Rust Worker compiled to WebAssembly plus one singleton Durable Object with built-in SQLite. The dashboard is served as Workers static assets. There is no database, server or container to maintain.
 - **Live updates**: agents and dashboards connect over hibernating WebSockets. Frames arrive every 2 s while someone is watching and drop to every 30 s when nobody is, to save quota.
-- **No data loss on disconnect**: the agent samples every second and sends one rollup per minute, keeping each until the server acknowledges it. It buffers up to 24 h of rollups while offline and resends them after reconnecting.
+- **Offline buffering** — the agent samples every second and sends one rollup per minute, keeping each until the server acknowledges it. It keeps up to 1,440 unacknowledged minutes in memory. A full queue evicts the oldest record and a process restart clears the queue.
 - **History and traffic**: charts from 1 h to 90 d (CPU, memory/swap, network, disk, load), plus monthly traffic for each server.
 - **Alerts**: threshold and offline alerts, sent to Telegram or a webhook.
 - **Secure by default**: each server has its own token, compared in constant time. The agent runs as a non-root user under systemd hardening. Updates must pass an RSA signature check and a SHA-256 check, and roll back automatically if they fail.
-- **Public read-only dashboard**: visitors can see the overview and history, but not hostnames, kernels, IPs, tokens or alert rules. Managing servers requires signing in.
+- **Optional public dashboard** — Sign-in is required by default. When enabled, visitors can see the overview and history, but not hostnames, kernels, IPs, tokens or alert rules. Managing servers requires signing in.
 - **Seven themes, light/dark modes and phone layouts**: the admin sets a site default, and visitors can pick their own theme.
 
 ## Performance
@@ -27,11 +27,11 @@ A VPS monitor written in Rust that runs entirely on the **Cloudflare free tier**
 |---|---|
 | Agent memory | RSS about 4 MB, CPU ≈ 0% |
 | Agent binary | static musl build, about 3 MB (amd64 / arm64) |
-| Worker bundle | about 890 KiB of wasm (about 340 KiB gzipped); the free-plan limit is 3 MiB |
+| Worker bundle | about 916 KiB of wasm (about 353 KiB gzipped); the free-plan limit is 3 MiB |
 | Front end | landing page about 232 KB of JS and 20 KB of CSS (gzipped); detail and admin pages load on demand |
 | Sampling / reporting | samples every 1 s; live frames every 2 s (someone watching) or 30 s (nobody watching); one rollup per minute |
 | Retention | per-minute data for 7 days, per-hour data for 90 days |
-| Free-tier capacity | about **30 servers**, limited by SQLite rows written per day (about 3k per server per day); see [design §5.4](docs/design.md) |
+| Free-tier capacity | Plan for **20–25 servers** to start. At 30 servers, steady writes reach about 91,464 rows a day before alerts and catch-up. See [design §5.4](docs/design.md) |
 
 ## Screenshots
 
@@ -72,7 +72,7 @@ A VPS monitor written in Rust that runs entirely on the **Cloudflare free tier**
 
 ## Quick start
 
-You only need a browser; nothing has to be installed locally.
+The dashboard can be deployed in a browser. Publishing the agent requires a signing key.
 
 1. **Set up Cloudflare**: open **Workers & Pages** once and register your `*.workers.dev` subdomain. Note your **Account ID**, then create an **API Token** from the *Edit Cloudflare Workers* template.
 2. **Fork this repo** and enable workflows on the **Actions** tab.
@@ -82,21 +82,15 @@ You only need a browser; nothing has to be installed locally.
    |---|:---:|---|
    | `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | ✅ | The credentials from step 1 |
    | `ADMIN_PASSWORD` | ✅ | Dashboard sign-in password |
+   | `ADMIN_API_TOKEN` | | Optional, at least 32 bytes. When set, use it for CLI Bearer auth. Otherwise the admin password still works. |
    | `AUTH_SECRET` | ✅ | A random string of at least 32 bytes, e.g. from `openssl rand -hex 32`. **Changing it invalidates every session and agent token** |
    | `TG_BOT_TOKEN` / `TG_CHAT_ID` / `WEBHOOK_URL` | | Optional alert channels |
 
-4. **Deploy**: run **Actions → Deploy → Run workflow**. When it finishes, the run Summary shows `https://moni-rs.<subdomain>.workers.dev`.
-5. **Release the agent**: push a `v*` tag (e.g. `v0.1.2`). **Release agent** builds the amd64 / arm64 binaries and attaches them to the Release. Signing needs `AGENT_RELEASE_SIGNING_KEY`; see [agent-updates.md](docs/agent-updates.md). The repo must be public.
-6. **Add a server**: in the dashboard, open **设置 (Settings) → 服务器 (Servers) → 添加服务器 (Add server)**, copy the install command, and run it as root on the VPS:
+4. **Release the agent** from a public repository. Configure `AGENT_RELEASE_SIGNING_KEY` and both copies of the public key as described in [agent-updates.md](docs/agent-updates.md). Push a tag matching the workspace version, e.g. `v0.1.4`.
+5. **Deploy** using **Actions → Deploy → Run workflow**. Pushes to main deploy after CI passes. Each deployment picks up the latest complete stable release and removes any optional Worker secrets that were cleared in Actions. If you release after deploying, run Deploy again to update the target.
+6. **Add a server** in the dashboard under **管理 → 服务器 → 添加服务器**. Save the token and the command separately. Run the command as a regular user on the VPS. It verifies the installer checksum before invoking sudo. Paste the token when prompted. Remote endpoints require `wss://`.
 
-   ```sh
-   curl -fsSL https://github.com/<owner>/moni-rs/releases/latest/download/install-agent.sh \
-     | sudo sh -s -- --repo <owner>/moni-rs \
-         --server wss://moni-rs.<subdomain>.workers.dev/ws/agent \
-         --token mn_<server_id>_<secret>
-   ```
-
-To upgrade, rerun the install command with no arguments. Add `--auto-update` to check for new releases every 6 h. To uninstall, run `sudo sh install-agent.sh --uninstall`. Optional settings are listed in [scripts/agent.env.example](scripts/agent.env.example).
+For an existing installation, use a verified copy of the installer and run `sudo sh install-agent.sh` to upgrade. Add `--auto-update` for checks every six hours or `--uninstall` to remove it. See [scripts/agent.env.example](scripts/agent.env.example) for options.
 
 ## Local development
 
@@ -106,7 +100,9 @@ You need Rust ≥ 1.94 with the `wasm32-unknown-unknown` target, `worker-build` 
 pnpm install && cp crates/worker/.dev.vars.example crates/worker/.dev.vars
 pnpm build:web
 pnpm dev                                      # http://127.0.0.1:8787
-cargo run -p moni-agent -- --server ws://127.0.0.1:8787/ws/agent --token mn_xxx_yyy
+read -rsp "Agent token: " MONI_TOKEN && export MONI_TOKEN
+cargo run -p moni-agent -- --server ws://127.0.0.1:8787/ws/agent
+unset MONI_TOKEN
 scripts/e2e.sh --quick --ui                   # end-to-end tests + browser smoke test
 pnpm --filter moni-web screenshots           # regenerate docs/screenshots from mock data
 ```
@@ -115,7 +111,7 @@ pnpm --filter moni-web screenshots           # regenerate docs/screenshots from 
 
 **Can't reach the dashboard from mainland China?** `*.workers.dev` is blocked there. Add a custom domain hosted on Cloudflare to the Worker, and use that domain in the install command's `--server`.
 
-**Don't want a public dashboard?** Set `PUBLIC_DASHBOARD` to `"false"` in `crates/worker/wrangler.jsonc` and redeploy.
+**Want a public dashboard?** Set `PUBLIC_DASHBOARD` to `"true"` in `crates/worker/wrangler.jsonc` and redeploy.
 
 ## Docs
 

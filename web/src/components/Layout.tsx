@@ -20,7 +20,7 @@ function Tip({ label, children }: { label: string; children: ReactElement }) {
 }
 
 function ConnIndicator() {
-  const { conn } = useLive();
+  const conn = useLive((s) => s.conn);
   const open = conn === "open";
   return (
     <Tip label={open ? "实时连接正常" : "实时连接断开，正在重连"}>
@@ -71,7 +71,7 @@ export function Layout({
   onLogout: () => void;
   children: ReactNode;
 }) {
-  const { alerts } = useLive();
+  const alerts = useLive((s) => s.alerts);
   const [picker, setPicker] = useState(false);
   // Mounted on first open only, so its chunk stays off the landing page.
   const [pickerUsed, setPickerUsed] = useState(false);

@@ -45,6 +45,7 @@ pub struct Sampler {
     mounts: Vec<String>,
     last_sample: Instant,
     last_disk: Instant,
+    last_processes: Option<Instant>,
     disk_used: u64,
     disk_total: u64,
 }
@@ -65,6 +66,7 @@ impl Sampler {
             mounts: config.disks.clone(),
             last_sample: Instant::now(),
             last_disk: Instant::now(),
+            last_processes: None,
             disk_used: 0,
             disk_total: 0,
         };
@@ -147,11 +149,17 @@ impl Sampler {
     pub fn sample(&mut self, ts_ms: i64) -> Sample {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().without_tasks(),
-        );
+        if self
+            .last_processes
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            self.last_processes = Some(Instant::now());
+            self.sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing().without_tasks(),
+            );
+        }
         self.networks.refresh(true);
         let now = Instant::now();
         let traffic = self

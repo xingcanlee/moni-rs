@@ -2,6 +2,8 @@
 ADMIN_PASSWORD=dev-admin
 # 至少 32 字节随机串：openssl rand -hex 32；更换后会使会话和所有 Agent token 失效。
 AUTH_SECRET=dev-auth-secret-change-me-0123456789abcdef
+# 可选，设置后 CLI 只接受独立 Bearer 凭据，至少 32 字节
+# ADMIN_API_TOKEN=
 # 可选：告警通知
 # TG_BOT_TOKEN=
 # TG_CHAT_ID=

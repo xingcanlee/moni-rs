@@ -38,6 +38,7 @@ export class Hub {
         }
         const cursor = state.storage.sql.exec(query, ...args);
         this.cursors?.push({ query, cursor });
+        this.fetchCursors?.push(cursor);
         return cursor;
       },
     });
@@ -62,6 +63,15 @@ export class Hub {
 
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    if (path.endsWith('/history') || (path === '/api/servers' && req.method === 'GET')) {
+      const cursors = this.fetchCursors = [];
+      try {
+        return await this.inner.fetch(req);
+      } finally {
+        this.fetchReads = cursors.reduce((n, cursor) => n + cursor.rowsRead, 0);
+        this.fetchCursors = undefined;
+      }
+    }
     if (!path.startsWith('/__test/')) return this.inner.fetch(req);
     const input = req.method === 'POST' ? await req.json() : {};
     switch (path) {
@@ -90,7 +100,7 @@ export class Hub {
           return Response.json({ ok: false });
         }
       case '/__test/stats':
-        return Response.json({ last: this.last, alarmSets: this.alarmSets,
+        return Response.json({ last: this.last, fetchReads: this.fetchReads, alarmSets: this.alarmSets,
           alarmGets: this.alarmGets, nextAlarm: await this.state.storage.getAlarm() });
       default:
         return new Response('not found', { status: 404 });

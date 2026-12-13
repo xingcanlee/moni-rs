@@ -19,33 +19,22 @@ gh secret set AGENT_RELEASE_SIGNING_KEY < release-private.pem
 
 ## 启用
 
-在管理页面新增节点后，直接复制包含地址、仓库和 token 的安装命令。使用从可信仓库取得的安装器即可，无需单独下载公钥：
+请从可信的 HTTPS 看板复制安装命令。看板构建时将仓库安装脚本作为静态资源打包，同时嵌入脚本的 SHA-256。命令先在普通用户下下载并校验脚本，再使用 sudo 运行。校验值依赖看板本身的可信性。按提示粘贴 Token，交互式输入会关闭终端回显。发布后再次部署看板，升级按钮才会使用新发布的版本。
+
+已有独立核验过的本地安装器时，也可运行下面的命令。替换仓库和地址。
 
 ```sh
-curl -fsSL https://github.com/xingcanlee/moni-rs/releases/latest/download/install-agent.sh \
-  | sudo sh -s -- --repo xingcanlee/moni-rs \
-      --server wss://monitor.example/ws/agent --token mn_SERVER_SECRET
+sudo sh install-agent.sh --repo xingcanlee/moni-rs --server wss://monitor.example/ws/agent --token-stdin
 ```
 
-`v0.1.2` 的安装器可直接接入使用协议 3 的 Agent；旧协议主机需要管理员手动执行一次安装命令。安装期间主机会短暂离线。
-
-已配置签名更新的主机可不带参数重跑安装器，自动读取本机固定仓库、公钥并保留连接与采集配置：
-
-```sh
-curl -fsSL https://github.com/xingcanlee/moni-rs/releases/latest/download/install-agent.sh | sudo sh
-```
-
-仅保留旧版 `agent.env`、尚未固定仓库和公钥的主机，首次迁移时在上述命令末尾使用 `sudo sh -s -- --repo xingcanlee/moni-rs`，即可保留现有地址、token 和采集配置；之后无需再传仓库。
-
-轮换 token 后，复制页面生成的新命令再执行即可。显式 `--token`、`--server`、`--interval` 只替换对应配置项；未传入的字段、网卡、磁盘及其他自定义项保持原值。也可在已有安装脚本上运行 `sudo sh install-agent.sh --token mn_NEW_SECRET`，只更换连接凭据并重启。无需额外的 `--reconfigure` 开关。
+重装期间服务器会短暂离线。已有固定仓库和公钥时，用 `sudo sh install-agent.sh` 即可升级。仅有旧版 `agent.env` 的主机可加 `--repo xingcanlee/moni-rs` 完成首次迁移。只轮换凭据可使用 `sudo sh install-agent.sh --token-stdin`。兼容保留的 `--token TOKEN` 可能出现在命令历史和进程列表中。`--interval` 仅用于兼容，周期由 Hub 下发。
 
 安装和升级都必须通过签名校验；缺少 `SHA256SUMS.sig` 或验签失败时不会修改现有安装。默认可由管理 API 下发升级；安装时加 `--auto-update`，systemd timer 会每 6 小时检查一次最新稳定版，并加随机延迟。也可立即执行 `sudo systemctl start moni-agent-update-auto.service` 检查并安装更新，无需再次提供地址、token 或公钥。
 
 仓库改名（如 `cyberspacelee/moni-rs` → `xingcanlee/moni-rs`）后，已安装主机固定的仍是旧仓库，面板下发升级会得到 `repo_mismatch`。公钥未变，在每台主机执行一次下面的命令，用本机已固定的公钥改固定仓库，同时升级到最新版：
 
 ```sh
-curl -fsSL https://github.com/xingcanlee/moni-rs/releases/latest/download/install-agent.sh \
-  | sudo sh -s -- --repo xingcanlee/moni-rs --update-public-key /etc/moni/release.pub
+sudo sh install-agent.sh --repo xingcanlee/moni-rs --update-public-key /etc/moni/release.pub
 ```
 
 更换发布信任根属于管理员操作：先核实新公钥，再用 `--update-public-key /trusted/path/release-public.pem` 显式配置。安装器不会用内置公钥静默覆盖已有固定公钥。fork 发布时需要同步修改仓库公钥和安装器内置公钥。

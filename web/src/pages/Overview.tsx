@@ -1,5 +1,5 @@
 import { SearchIcon, ServerIcon, TriangleAlertIcon } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { memo, type ReactNode, useState } from "react";
 import type { ServerStatus } from "@/api/generated";
 import { EmptyState, PageSpinner, Segmented, StatusDot, UsageMeter, levelColor } from "@/components/common";
 import { Flag, countryName } from "@/components/Flag";
@@ -38,7 +38,9 @@ function hostLine(s: ServerStatus): string {
   return [s.country && countryName(s.country), s.host && `${s.host.cpu_cores} 核`, s.host?.arch].filter(Boolean).join(" · ") || s.id;
 }
 
-function ServerCard({ s, now, recent }: { s: ServerStatus; now: number; recent: readonly RecentPoint[] }) {
+const EMPTY_RECENT: readonly RecentPoint[] = [];
+
+const ServerCard = memo(function ServerCard({ s, now, recent }: { s: ServerStatus; now: number; recent: readonly RecentPoint[] }) {
   const m = s.metrics;
   const cpu = m?.cpu_pct ?? null;
   const live = s.online && m != null;
@@ -106,12 +108,12 @@ function ServerCard({ s, now, recent }: { s: ServerStatus; now: number; recent: 
       </Card>
     </a>
   );
-}
+});
 
 type Filter = "all" | "online" | "offline";
 
 export function Overview({ admin }: { admin: boolean }) {
-  const { ready, servers, alerts, recent } = useLive();
+  const { ready, servers, alerts, recent } = useLive((s) => s);
   const now = useNow();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -200,7 +202,7 @@ export function Overview({ admin }: { admin: boolean }) {
           ) : (
             <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3">
               {shown.map((s) => (
-                <ServerCard key={s.id} s={s} now={now} recent={recent.get(s.id) ?? []} />
+                <ServerCard key={s.id} s={s} now={s.online ? 0 : now} recent={recent.get(s.id) ?? EMPTY_RECENT} />
               ))}
             </div>
           )}

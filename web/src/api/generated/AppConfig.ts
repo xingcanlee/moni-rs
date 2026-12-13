@@ -2,4 +2,4 @@
 import type { Notifications } from "./Notifications";
 import type { Retention } from "./Retention";
 
-export type AppConfig = { version: string, report_interval_s: number, agent_release_repo: string | null, retention: Retention, notifications: Notifications, };
+export type AppConfig = { version: string, report_interval_s: number, agent_release_repo: string | null, agent_release_version: string | null, retention: Retention, notifications: Notifications, };

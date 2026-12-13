@@ -1,5 +1,7 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 
@@ -7,6 +9,11 @@ import { defineConfig } from "vite";
 const backend = process.env.MONI_BACKEND ?? "http://127.0.0.1:8787";
 
 export default defineConfig({
+  define: {
+    "import.meta.env.INSTALLER_SHA256": JSON.stringify(
+      createHash("sha256").update(readFileSync(new URL("../scripts/install-agent.sh", import.meta.url))).digest("hex"),
+    ),
+  },
   plugins: [react(), tailwindcss()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   server: {

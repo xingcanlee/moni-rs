@@ -12,11 +12,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: 1.94.1
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Verify release version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -25,7 +26,7 @@ jobs:
           test "$RELEASE_TAG" = "v$version" || { echo 'Tag must match workspace.package.version'; exit 1; }
           printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$'
       - name: Install cargo-zigbuild
-        run: python3 -m pip install cargo-zigbuild
+        run: python3 -m pip install cargo-zigbuild==0.25.0
       - name: Build static binaries
         run: |
           cargo zigbuild --locked --profile agent-release -p moni-agent \
@@ -36,6 +37,22 @@ jobs:
           cp scripts/install-agent.sh dist/
           cp scripts/update-agent.sh dist/
           cp scripts/release-public.pem dist/
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: unsigned-agent
+          path: dist/*
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: unsigned-agent
+          path: dist
+      - name: Create checksum manifest
+        run: |
           (cd dist && sha256sum moni-agent-linux-amd64 moni-agent-linux-arm64 install-agent.sh update-agent.sh release-public.pem > SHA256SUMS)
       - name: Sign checksum manifest
         env:
@@ -51,26 +68,26 @@ jobs:
           key_bits=$(openssl rsa -pubin -in "$public_file" -text -noout 2>/dev/null | sed -n 's/^Public-Key: (\([0-9][0-9]*\) bit)$/\1/p')
           test -n "$key_bits" && test "$key_bits" -ge 3072
           openssl pkey -pubin -in "$public_file" -outform DER -out "$public_file.der"
-          openssl pkey -pubin -in scripts/release-public.pem -outform DER -out "$public_file.pinned.der"
-          cmp -s "$public_file.der" "$public_file.pinned.der" || { echo 'Signing key does not match scripts/release-public.pem'; exit 1; }
-          sed -n '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/p' scripts/install-agent.sh > "$public_file.installer.pem"
-          cmp -s "$public_file.installer.pem" scripts/release-public.pem || { echo 'Installer trust key does not match scripts/release-public.pem'; exit 1; }
+          openssl pkey -pubin -in dist/release-public.pem -outform DER -out "$public_file.pinned.der"
+          cmp -s "$public_file.der" "$public_file.pinned.der" || { echo 'Signing key does not match dist/release-public.pem'; exit 1; }
+          sed -n '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/p' dist/install-agent.sh > "$public_file.installer.pem"
+          cmp -s "$public_file.installer.pem" dist/release-public.pem || { echo 'Installer trust key does not match dist/release-public.pem'; exit 1; }
           openssl dgst -sha256 -sign "$key_file" -passin pass: -out dist/SHA256SUMS.sig dist/SHA256SUMS
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: moni-agent
           path: dist/*
   publish:
-    needs: build
+    needs: sign
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: moni-agent
           path: dist
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*

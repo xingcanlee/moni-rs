@@ -202,6 +202,7 @@ fn config_and_server_dtos_match_api() {
     for repo in [Value::Null, json!("owner/moni-rs")] {
         assert_roundtrip::<AppConfig>(json!({
             "version": "0.1.0", "report_interval_s": 5, "agent_release_repo": repo,
+            "agent_release_version": "v0.1.0",
             "retention": {"minute_days": 7, "hour_days": 90},
             "notifications": {"telegram": true, "webhook": false}
         }));

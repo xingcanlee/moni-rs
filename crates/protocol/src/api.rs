@@ -11,6 +11,7 @@ pub struct AppConfig {
     pub version: String,
     pub report_interval_s: u32,
     pub agent_release_repo: Option<String>,
+    pub agent_release_version: Option<String>,
     pub retention: Retention,
     pub notifications: Notifications,
 }

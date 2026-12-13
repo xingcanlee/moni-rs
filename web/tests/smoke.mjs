@@ -11,7 +11,8 @@ const password = process.env.MONI_PASSWORD ?? "dev-admin";
 const name = `smoke-${Date.now().toString(36)}`;
 
 const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {});
-const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+const page = await context.newPage();
 const failures = [];
 page.on("pageerror", (e) => failures.push(`page error: ${e.message}`));
 page.on("response", (r) => {
@@ -29,6 +30,14 @@ page.on("dialog", (d) => {
 const dialog = () => page.getByRole("dialog");
 /** Answers an in-page confirmation by pressing its action button. */
 const confirm = (action) => page.getByRole("alertdialog").getByRole("button", { name: action }).click();
+
+async function checkInstallCommand() {
+  const token = await page.locator("[data-token]").textContent();
+  assert.match(token ?? "", /^mn_[a-z0-9-]+_[A-Za-z0-9_-]{43}$/);
+  const command = await dialog().locator("pre").innerText();
+  assert.ok(!command.includes(token) && command.includes("--token-stdin"));
+  assert.ok(command.includes("sha256sum -c") && !command.includes("| sudo"));
+}
 
 const step = async (label, fn) => {
   await fn();
@@ -53,8 +62,7 @@ try {
     await page.fill('input[placeholder="例如 香港 01"]', name);
     await dialog().locator('button[type="submit"]').click();
     await page.waitForSelector("text=Token 只显示这一次");
-    const token = await page.locator("[data-token]").textContent();
-    assert.match(token ?? "", /^mn_[a-z0-9-]+_[A-Za-z0-9_-]{43}$/);
+    await checkInstallCommand();
     await page.click("text=我已保存");
   });
 
@@ -71,6 +79,7 @@ try {
     await row().locator("text=轮换 Token").click();
     await confirm("轮换");
     await page.waitForSelector("text=Token 只显示这一次");
+    await checkInstallCommand();
     await page.click("text=我已保存");
   });
 
@@ -110,11 +119,56 @@ try {
     await row().waitFor({ state: "detached" });
   });
 
-  await step("logout (bodyless POST)", async () => {
+  await step("logout failure, retry and cross-tab sign-out", async () => {
+    const other = await page.context().newPage();
+    await other.goto(base);
+    await other.getByRole("button", { name: "退出" }).waitFor();
+    await page.route("**/api/auth/logout", (r) => r.abort(), { times: 1 });
     await page.getByRole("button", { name: "退出" }).click();
+    await page.getByText(/退出失败/).waitFor();
+    assert.equal(await page.locator("[data-server-row], [data-token]").count(), 0);
+    await page.getByRole("button", { name: "重试退出" }).click();
     await page.waitForSelector("a:has-text('登录')");
+    await other.waitForSelector("a:has-text('登录')");
+    await other.close();
     await page.goto(`${base}/#/settings/servers`);
     await page.waitForSelector('input[type="password"]');
+  });
+
+  await step("published target, job removal, history refresh and keyboard navigation", async () => {
+    const servers = ["a", "b"].map((id) => ({
+      id, name: "server-" + id, online: false, agent_version: "0.1.0", country: null,
+      host: null, metrics: null, alerts_firing: 0, last_seen_ms: null, created_ms: 0,
+      traffic_month: { rx_bytes: 0, tx_bytes: 0, since_ms: 0 },
+    }));
+    let polls = 0;
+    await page.clock.install();
+    await page.route("**/api/auth/me", (r) => r.fulfill({ json: { authenticated: true } }));
+    await page.route("**/api/config", (r) => r.fulfill({ json: {
+      version: "0.3.0", agent_release_repo: "test/project", agent_release_version: "v0.2.0",
+    } }));
+    await page.route("**/api/agent-updates", (r) => r.fulfill({ json:
+      ++polls === 1 ? [{ server_id: "a", version: "v0.2.0", state: "queued" }] : [],
+    }));
+    await page.route("**/history?range=24h", (r) =>
+      r.fulfill({ json: { range: "24h", step_ms: 60_000, points: [] } }));
+    await page.routeWebSocket("**/ws/dashboard", (ws) =>
+      ws.send(JSON.stringify({ type: "snapshot", servers, alerts: [] })));
+    await page.reload();
+    await page.getByText("等待升级到 v0.2.0").waitFor();
+    await page.clock.fastForward(6000);
+    await page.getByText("全部升级到 v0.2.0").waitFor();
+    await page.clock.fastForward(12_000);
+    assert.equal(polls, 2);
+    await page.getByRole("link", { name: "server-a" }).click();
+    await page.getByText("该时间范围内暂无数据").waitFor();
+    const next = page.waitForRequest("**/history?range=24h");
+    await page.clock.fastForward(301_000);
+    await next;
+    await page.getByText("24 小时", { exact: true }).focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "7 天");
+    assert.equal(new URL(page.url()).hash, "#/server/a");
   });
 
   assert.deepEqual(failures, [], `unexpected errors:\n${failures.join("\n")}`);

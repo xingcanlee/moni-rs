@@ -7,8 +7,8 @@
 - JSON 字段一律 snake_case；时间戳统一为 Unix 毫秒，字段名以 `_ms` 结尾；字节数用 `u64`，速率单位为 bytes/s。
 - `u64`/`i64` 在 TS 中映射为 `number`（ts-rs 通过 `#[ts(type = "number")]` 指定）。
 - 错误响应：HTTP 4xx/5xx，响应体 `{"error": "<code>", "message": "<可读说明>"}`。错误码：`unauthorized`、`forbidden`、`not_found`、`bad_request`、`conflict`、`rate_limited`、`not_configured`、`internal`。
-- 鉴权：除 `/api/health`、`/api/public`、`/api/auth/login` 外，所有 `/api/*` 和 `/ws/dashboard` 都需要管理员会话（Cookie `moni_session`）或 `Authorization: Bearer <ADMIN_PASSWORD>`。
-- 公开访问：Worker 变量 `PUBLIC_DASHBOARD="true"` 时，未登录访客可以只读访问 `GET /ws/dashboard` 和 `GET /api/servers/:id/history`，看到的是**脱敏视图**（见 §5.1）。其他接口仍返回 `401`。公开的 history 响应带 `Cache-Control: public, max-age=60` 并写入边缘缓存，避免访客消耗 Hub 的请求与读取额度。
+- 鉴权：除 `/api/health`、`/api/public`、`/api/auth/login` 外，所有 `/api/*` 和 `/ws/dashboard` 都需要管理员会话（Cookie `moni_session`）或管理 Bearer。设置 `ADMIN_API_TOKEN`（至少 32 字节）后使用 `Authorization: Bearer <ADMIN_API_TOKEN>`，不再接受密码作 Bearer。未设置时沿用 `ADMIN_PASSWORD`。
+- 公开访问默认关闭。Worker 变量 `PUBLIC_DASHBOARD="true"` 时，未登录访客可以只读访问 `GET /ws/dashboard` 和 `GET /api/servers/:id/history`，看到的是**脱敏视图**（见 §5.1）。其他接口仍返回 `401`。公开的 history 响应带 `Cache-Control: public, max-age=60` 并写入边缘缓存，避免访客消耗 Hub 的请求与读取额度。
 - CSRF：使用 Cookie 鉴权时，`/ws/dashboard` 握手和所有非 GET 的 `/api/*` 请求都必须带 `Origin`，并且与请求目标源完全一致（缺失、`null` 或不一致 → `403 forbidden`）；带请求体的写操作必须使用 `Content-Type: application/json`（否则返回 `415`，错误码 `bad_request`）。Bearer 鉴权（CLI）不校验 Origin。`/api/auth/login` 同样校验 Origin（存在时必须一致）。
 
 ## 1. 认证
@@ -21,6 +21,10 @@
 | GET | `/api/health` | — | `200 "ok"`（无需鉴权） |
 | GET | `/api/public` | — | `200 {"enabled": boolean, "appearance": Appearance}`（无需鉴权）。`enabled` 即 `PUBLIC_DASHBOARD` 是否开启；`appearance` 见 §2.1。响应带 `Cache-Control: public, max-age=60` 并写入边缘缓存 |
 
+登录 JSON 最大 4 KiB，超过返回 413。登录和管理 Bearer 请求共用每 IP 每分钟 60 次的边缘限流，公开 WS 握手和公开历史共用另一组同等限流，超限返回 429。边缘计数按接入点近似执行。Hub 另对连续登录失败限流。
+
+退出会清除浏览器 Cookie 并关闭使用该 Cookie 的管理连接。Cookie 签名无服务端会话表，独立保存的副本在到期或轮换密码前仍可能有效。
+
 ## 2. 配置
 
 `GET /api/config` → `AppConfig`
@@ -28,6 +32,7 @@
 type AppConfig = {
   version: string;                 // worker 版本（CARGO_PKG_VERSION）
   report_interval_s: number;       // 有人查看时的实时上报周期，默认 2 秒；不是当前连接的动态周期
+  agent_release_version: string | null; // 部署时确认的稳定版 tag，未确认时为 null
   agent_release_repo: string | null;   // 例如 "owner/moni-rs"，用于生成安装命令
   retention: { minute_days: number; hour_days: number };
   notifications: { telegram: boolean; webhook: boolean };
@@ -89,7 +94,7 @@ type ServerStatus = {
 | GET | `/api/servers` | — | `ServerStatus[]`（按 name 排序） |
 | POST | `/api/servers` | `{"name": string, "id"?: string}` | `201 {"server": ServerStatus, "token": string}`。id 省略时由 name 生成 slug，冲突时追加 `-2`、`-3`…；id 已存在且是显式指定的 → `409 conflict` |
 | PATCH | `/api/servers/:id` | `{"name"?: string}` | `200 ServerStatus` |
-| DELETE | `/api/servers/:id` | — | `204`。断开 Agent 连接，删除该服务器的所有数据（包括 metrics、alert_state、alert_events），不发送 resolved 通知 |
+| DELETE | `/api/servers/:id` | — | `204`。断开 Agent，立即移除服务器、告警、任务和历史访问入口。剩余指标按小时分批清理，完成前复用 ID 返回 409。已缓存的公开历史最多再保留 60 秒。不发送 resolved 通知 |
 | POST | `/api/servers/:id/token` | — | `200 {"token": string}`。轮换 token，断开当前 Agent（关闭码 4003） |
 | GET | `/api/servers/:id/history?range=` | `range` ∈ `1h,6h,24h,7d,30d,90d`，默认 `24h` | `200 History` |
 
@@ -143,9 +148,11 @@ type ActiveAlert = {
 
 单位约定：cpu/mem/swap/disk 用百分比（0–100），load1 为原值，net_rx/net_tx 为 bytes/s，offline 规则只使用 `duration_s`。
 
+服务器和规则名称去除首尾空格后不能为空，长度上限为 256 个 UTF-8 字节。启用指标规则时阈值和显式恢复阈值必须为非负有限数，百分比上限为 100。`gt` 的恢复阈值不得大于触发阈值，`lt` 则不得小于。默认恢复阈值为触发值的 90%（gt）或 110%（lt）。到达物理边界时，gt 可在零值恢复，lt 百分比可在 100% 恢复。无效规则返回 400。存量无效规则可停用。`ActiveAlert.value` 记录触发时的取值。
+
 ## 5. Dashboard WebSocket
 
-`GET /ws/dashboard`（需管理员会话；浏览器会自动带上同源 Cookie）。服务端只推送消息，客户端发送的消息会被忽略。
+`GET /ws/dashboard`（需管理员会话；浏览器会自动带上同源 Cookie）。浏览器打开后发一次 `{"type":"ready"}`，Hub 忽略其内容。会话到期或退出时服务端停止推送并用 4003 关闭连接。
 
 ```ts
 type DashboardEvent =
@@ -208,11 +215,11 @@ type UpdateStatus = {
 
 ## 7. 管理端统一升级
 
-以下接口只允许管理员 Cookie / Bearer，沿用 §1 的 Origin、JSON 检查，不对公开页面或 Agent token 开放。管理页「服务器」列表以面板自身版本（`/api/config` 的 `version`）为升级目标，有任务进行中时轮询状态；Dashboard 事件不变。
+以下接口只允许管理员 Cookie / Bearer，沿用 §1 的 Origin、JSON 检查，不对公开页面或 Agent token 开放。管理页「服务器」列表只用 `/api/config` 的 `agent_release_version` 作为推荐目标。未确认完整发布时隐藏升级按钮。页面可见且有任务进行中时轮询状态；Dashboard 事件不变。
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
-| POST | `/api/agent-updates` | `{"version":"v0.1.1","server_ids":["vps-1"]}` | `202 AgentUpdateStatus[]`；省略 `server_ids` 表示全部服务器 |
+| POST | `/api/agent-updates` | `{"version":"v0.1.4","server_ids":["vps-1"]}` | `202 AgentUpdateStatus[]`；省略 `server_ids` 表示全部服务器 |
 | GET | `/api/agent-updates` | — | `200 AgentUpdateStatus[]`，每台只保留最近一次任务，按请求时间倒序 |
 
 只接受稳定版 `vX.Y.Z`，各段无前导零、最多 9 位数字；不支持预发布、`latest`、降级或任意下载源。仓库固定为 Worker 变量 `AGENT_RELEASE_REPO`，缺失或非法返回 `503 not_configured`。显式 `server_ids` 必须包含 1–100 个不重复且存在的 ID，省略时全量也最多 100 台；先验证全部目标，非法请求不会创建部分任务。请求体最多 16 KiB，超出返回 `413`；未知字段和重复 JSON 字段被拒绝。

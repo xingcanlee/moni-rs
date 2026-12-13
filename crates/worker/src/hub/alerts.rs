@@ -71,7 +71,7 @@ impl Hub {
 
     pub(super) fn alert_events(&self, req: &Request) -> Result<Response> {
         let mut limit = 50i64;
-        let mut before = i64::MAX;
+        let mut before = (1i64 << 53) - 1;
         for (key, value) in req.url()?.query_pairs() {
             match key.as_ref() {
                 "limit" => match value.parse::<i64>() {
@@ -79,7 +79,7 @@ impl Hub {
                     _ => return error::bad_request("limit must be a positive integer"),
                 },
                 "before_id" => match value.parse::<i64>() {
-                    Ok(n) if n > 0 => before = n,
+                    Ok(n) if n > 0 => before = n.min((1i64 << 53) - 1),
                     _ => return error::bad_request("before_id must be a positive integer"),
                 },
                 _ => {}
@@ -105,8 +105,10 @@ impl Hub {
         if rule.name.trim().is_empty() || rule.name.len() > 256 {
             return Ok(Some("Rule name must contain 1–256 bytes"));
         }
-        if !rule.threshold.is_finite() || rule.recover_threshold.is_some_and(|v| !v.is_finite()) {
-            return Ok(Some("Thresholds must be finite"));
+        if rule.enabled && !alert_logic::valid_thresholds(rule) {
+            return Ok(Some(
+                "Invalid metric range or overlapping recovery threshold",
+            ));
         }
         if rule.duration_s > 86_400 {
             return Ok(Some("duration_s must be between 0 and 86400"));
@@ -156,9 +158,7 @@ impl Hub {
             return error::bad_request(message);
         }
         self.write_rule(&rule)?;
-        if self.state.storage().get_alarm().await?.is_none() {
-            self.schedule_alarm().await?;
-        }
+        self.ensure_alarm_soon().await?;
         Response::from_json(&rule).map(|response| response.with_status(201))
     }
 
@@ -217,6 +217,9 @@ impl Hub {
             self.resolve_rule(id)?;
         }
         self.write_rule(&rule)?;
+        if rule.enabled && rule.metric == AlertMetric::Offline {
+            self.ensure_alarm_soon().await?;
+        }
         Response::from_json(&rule)
     }
 
@@ -271,7 +274,8 @@ impl Hub {
         &self,
         conn: &mut AgentConn,
         frame: &MetricsFrame,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut changed = false;
         let now = now_ms();
         #[derive(Deserialize)]
         struct Firing {
@@ -333,6 +337,7 @@ impl Hub {
                                     active_for(rule, &server, Some(value), since),
                                     now,
                                 )?;
+                                changed = true;
                             }
                         }
                         _ => {}
@@ -340,10 +345,11 @@ impl Hub {
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
-    pub(super) fn evaluate_offline(&self, now: i64) -> Result<()> {
+    pub(super) fn evaluate_offline(&self, now: i64) -> Result<Option<i64>> {
+        let mut next_due: Option<i64> = None;
         let rules = self.rules()?;
         let active = self.active_alerts()?;
         let servers = self
@@ -352,94 +358,117 @@ impl Hub {
             .sql()
             .exec("SELECT * FROM servers", None)?
             .to_array::<ServerRow>()?;
-        for server in servers {
-            let online = self
-                .state
-                .get_websockets_with_tag(&super::tag_for(&server.id))
+        for server in &servers {
+            if let Some(due) = self.offline_deadline(server, &rules, &active, now)? {
+                next_due = Some(next_due.map_or(due, |t| t.min(due)));
+            }
+        }
+        Ok(next_due)
+    }
+
+    pub(super) fn offline_deadline(
+        &self,
+        server: &ServerRow,
+        rules: &[AlertRule],
+        active: &[ActiveAlert],
+        now: i64,
+    ) -> Result<Option<i64>> {
+        let mut next_due: Option<i64> = None;
+        let online = self
+            .state
+            .get_websockets_with_tag(&super::tag_for(&server.id))
+            .iter()
+            .any(|ws| agent_conn(ws).is_some_and(|c| !c.closing && c.hello_received));
+        for rule in rules
+            .iter()
+            .filter(|r| r.enabled && r.metric == AlertMetric::Offline && applies(r, &server.id))
+        {
+            let firing = active
                 .iter()
-                .any(|ws| agent_conn(ws).is_some_and(|c| !c.closing));
-            for rule in rules
-                .iter()
-                .filter(|r| r.enabled && r.metric == AlertMetric::Offline && applies(r, &server.id))
-            {
-                let firing = active
-                    .iter()
-                    .find(|a| a.rule_id == rule.id && a.server_id == server.id);
-                if online {
-                    if let Some(alert) = firing {
-                        self.transition(AlertKind::Resolved, alert.clone(), now)?;
-                    }
-                } else if firing.is_none()
-                    && now.saturating_sub(server.last_seen_ms.unwrap_or(server.created_ms))
-                        >= i64::from(rule.duration_s) * 1000
-                {
-                    self.transition(AlertKind::Firing, active_for(rule, &server, None, now), now)?;
+                .find(|a| a.rule_id == rule.id && a.server_id == server.id);
+            if online {
+                if let Some(alert) = firing {
+                    self.transition(AlertKind::Resolved, alert.clone(), now)?;
+                }
+            } else if firing.is_none() {
+                let due = server
+                    .last_seen_ms
+                    .unwrap_or(server.created_ms)
+                    .saturating_add(i64::from(rule.duration_s) * 1000);
+                if due <= now {
+                    self.transition(AlertKind::Firing, active_for(rule, server, None, now), now)?;
+                } else {
+                    next_due = Some(next_due.map_or(due, |t| t.min(due)));
                 }
             }
         }
-        Ok(())
+        Ok(next_due)
     }
 
     fn transition(&self, kind: AlertKind, alert: ActiveAlert, now: i64) -> Result<()> {
-        let sql = self.state.storage().sql();
-        match kind {
-            AlertKind::Firing => {
-                sql.exec(
-                    "INSERT INTO alert_state (rule_id,server_id,since_ms,value) VALUES (?,?,?,?)",
-                    vec![
-                        alert.rule_id.as_str().into(),
-                        alert.server_id.as_str().into(),
-                        alert.since_ms.into(),
-                        alert.value.into(),
-                    ],
-                )?;
+        super::schema::ready(&self.state.storage().sql())?;
+        super::schema::transaction(&self.state.storage(), || {
+            let sql = self.state.storage().sql();
+            match kind {
+                AlertKind::Firing => {
+                    sql.exec(
+                        "INSERT INTO alert_state (rule_id,server_id,since_ms,value) VALUES (?,?,?,?)",
+                        vec![
+                            alert.rule_id.as_str().into(),
+                            alert.server_id.as_str().into(),
+                            alert.since_ms.into(),
+                            alert.value.into(),
+                        ],
+                    )?;
+                }
+                AlertKind::Resolved => {
+                    sql.exec(
+                        "DELETE FROM alert_state WHERE rule_id = ? AND server_id = ?",
+                        vec![
+                            alert.rule_id.as_str().into(),
+                            alert.server_id.as_str().into(),
+                        ],
+                    )?;
+                }
             }
-            AlertKind::Resolved => {
-                sql.exec(
-                    "DELETE FROM alert_state WHERE rule_id = ? AND server_id = ?",
-                    vec![
-                        alert.rule_id.as_str().into(),
-                        alert.server_id.as_str().into(),
-                    ],
-                )?;
-            }
-        }
-        let event = match kind {
-            AlertKind::Firing => "firing",
-            AlertKind::Resolved => "resolved",
-        };
-        let rule = self
-            .rules()?
-            .into_iter()
-            .find(|r| r.id == alert.rule_id)
-            .ok_or("Missing alert rule")?;
-        let notice = Notification {
-            event: event.into(),
-            rule: json!(rule),
-            server: json!({"id": alert.server_id, "name": alert.server_name}),
-            value: alert.value,
-            ts_ms: now,
-        };
-        sql.exec(
-            "INSERT INTO alert_events (rule_id,server_id,kind,value,ts_ms,rule_name,server_name)
-            VALUES (?,?,?,?,?,?,?)",
-            vec![
-                alert.rule_id.as_str().into(),
-                alert.server_id.as_str().into(),
-                event.into(),
-                alert.value.into(),
-                now.into(),
-                alert.rule_name.as_str().into(),
-                alert.server_name.as_str().into(),
-            ],
-        )?;
-        sql.exec(
-            "INSERT INTO notification_queue (server_id,notification_json) VALUES (?,?)",
-            vec![
-                alert.server_id.as_str().into(),
-                serde_json::to_string(&notice)?.into(),
-            ],
-        )?;
+            let event = match kind {
+                AlertKind::Firing => "firing",
+                AlertKind::Resolved => "resolved",
+            };
+            let rule = self
+                .rules()?
+                .into_iter()
+                .find(|r| r.id == alert.rule_id)
+                .ok_or("Missing alert rule")?;
+            let notice = Notification {
+                event: event.into(),
+                rule: json!(rule),
+                server: json!({"id": alert.server_id, "name": alert.server_name}),
+                value: alert.value,
+                ts_ms: now,
+            };
+            sql.exec(
+                "INSERT INTO alert_events (rule_id,server_id,kind,value,ts_ms,rule_name,server_name)
+                VALUES (?,?,?,?,?,?,?)",
+                vec![
+                    alert.rule_id.as_str().into(),
+                    alert.server_id.as_str().into(),
+                    event.into(),
+                    alert.value.into(),
+                    now.into(),
+                    alert.rule_name.as_str().into(),
+                    alert.server_name.as_str().into(),
+                ],
+            )?;
+            sql.exec(
+                "INSERT INTO notification_queue (server_id,notification_json) VALUES (?,?)",
+                vec![
+                    alert.server_id.as_str().into(),
+                    serde_json::to_string(&notice)?.into(),
+                ],
+            )?;
+            Ok(())
+        })?;
         self.broadcast(&DashboardEvent::Alert { kind, alert });
         Ok(())
     }

@@ -48,7 +48,9 @@ elif name == 'stat':
     print({'%u:%a': '0:' + mode, '%a': mode, '%s': info.st_size}[code])
 elif name == 'curl':
     url = next(arg for arg in args if arg.startswith('https://'))
-    if url.endswith('/releases/latest'):
+    if url.endswith('/assets/install-agent.sh'):
+        shutil.copyfile(root / 'install.sh', args[args.index('-o') + 1])
+    elif url.endswith('/releases/latest'):
         print(os.environ.get('TEST_LATEST', url.removesuffix('/latest') + '/tag/v1.2.3'), end='')
     else:
         asset = root / 'downloads' / url.rsplit('/', 1)[1]
@@ -96,18 +98,19 @@ elif name == 'install':
     source = source.replace(embedded_keys[0], public_key.read_text())
     installer.write_text(source)
 
-    settings_source = (Path(__file__).resolve().parents[1] / "web/src/pages/Settings.tsx").read_text()
+    settings_source = (Path(__file__).resolve().parents[1] / "web/src/pages/ServersTab.tsx").read_text()
     command_function = re.search(r"function installCommand\([^\n]+\): string \{\n.*?\n\}", settings_source, re.S)
     assert command_function, "Settings installCommand template was not found"
-    command_js = re.sub(r"function installCommand\([^\n]+\): string", "function installCommand(config, token)",
+    command_js = re.sub(r"function installCommand\([^\n]+\): string", "function installCommand(config)",
                         command_function[0], count=1)
-
-    def panel_command(token):
-        result = subprocess.run(["node", "-e", 'const location = {protocol: "https:", host: "example.com"};\n'
-                                 + command_js + '\nprocess.stdout.write(installCommand('
-                                 '{agent_release_repo: "example/moni-rs"}, process.env.TEST_INSTALL_TOKEN));'],
-                                env={**env, "TEST_INSTALL_TOKEN": token}, text=True, capture_output=True, check=True)
-        return result.stdout
+    command_js = command_js.replace("import.meta.env.INSTALLER_SHA256",
+                                    json.dumps(hashlib.sha256(installer.read_bytes()).hexdigest()))
+    command = subprocess.run(["node", "-e",
+                              'const location = {origin:"https://example.com",protocol:"https:",host:"example.com"};'
+                              'const installerUrl = "/assets/install-agent.sh";\n' + command_js +
+                              '\nprocess.stdout.write(installCommand({agent_release_repo: "example/moni-rs"}));'],
+                             text=True, capture_output=True, check=True).stdout
+    assert "--token-stdin" in command and "| sudo" not in command
 
     def sign():
         subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(private_key), "-out",
@@ -126,9 +129,9 @@ elif name == 'install':
         (downloads / "SHA256SUMS").write_text("".join(lines))
         sign()
 
-    def run(arguments, success=True):
+    def run(arguments, success=True, stdin=None):
         command = ["bash", "-o", "pipefail", "-c", arguments] if isinstance(arguments, str) else ["sh", str(installer), *arguments]
-        result = subprocess.run(command, env=env,
+        result = subprocess.run(command, env=env, input=stdin,
                                 text=True, capture_output=True, check=False)
         assert not re.search(r"mn_[A-Za-z0-9_-]+", result.stdout + result.stderr), "installer logged an agent token"
         assert (result.returncode == 0) == success, result.stdout + result.stderr
@@ -163,6 +166,7 @@ elif name == 'install':
                     args + ["--repo", "example/moni-rs\n../bad"],
                     args + ["--server", 'wss://example/\nMONI_TOKEN=oops'],
                     args + ["--token", 'mn_test_secret\nINJECT=yes'],
+                    args + ["--server", "ws://example.com/ws/agent"], args + ["--token-stdin"],
                     args + ["--version", "../../bad"], args + ["--version", "v1.2.3\n../bad"],
                     args + ["--version", "v01.2.3"], args + ["--version", "v1.2.3-rc1"],
                     args + ["--update-public-key", "/missing"], args + ["--reconfigure"],
@@ -172,12 +176,17 @@ elif name == 'install':
     assert not any(c[0] == "curl" for c in calls()), "invalid arguments attempted a download"
 
     release(b"first release")
-    run(panel_command("mn_test_secret"))
+    installer.write_text(source + "# altered after dashboard build\n")
+    run(command, success=False, stdin="mn_test_secret\n")
+    assert not any(c[0] == "sudo" for c in calls()), "unverified installer ran as root"
+    installer.write_text(source)
+    run(command, stdin="mn_test_secret\n")
+    assert not any("mn_test_secret" in str(c) for c in calls()), "token exposed in command arguments"
     assert binary.read_bytes() == b"first release"
     assert binary.stat().st_mode & 0o777 == 0o755
     assert config.stat().st_mode & 0o777 == 0o640
     assert 'MONI_TOKEN="mn_test_secret"\n' in config.read_text()
-    assert "MONI_INTERVAL=2\n" in config.read_text()
+    assert "MONI_INTERVAL=" not in config.read_text()
     assert pinned_key.read_bytes() == public_key.read_bytes()
     assert "User=moni\nGroup=moni\n" in unit.read_text()
     assert "NoNewPrivileges=true" in unit.read_text()
@@ -192,7 +201,7 @@ elif name == 'install':
     release(b"upgraded release")
     env["TEST_ARCH"] = "aarch64"
     previous_config = configuration()
-    run(panel_command("mn_rotated_secret"))
+    run(command, stdin="mn_rotated_secret\n")
     assert binary.read_bytes() == b"upgraded release"
     assert backup.read_bytes() == b"saved previous binary"
     assert configuration() == {**previous_config, "MONI_TOKEN": '"mn_rotated_secret"'}, "panel command did not rotate only the token"

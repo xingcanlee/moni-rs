@@ -28,19 +28,40 @@ fn active(state: UpdateState) -> bool {
 }
 
 impl Hub {
+    fn check_expiry(&self, job: &mut AgentUpdateStatus) -> Result<()> {
+        let now = auth::now_ms();
+        let expired = match job.state {
+            UpdateState::Queued => now.saturating_sub(job.requested_ms) >= QUEUED_TTL_MS,
+            UpdateState::Accepted => now.saturating_sub(job.updated_ms) >= ACCEPTED_TTL_MS,
+            _ => false,
+        };
+        if expired {
+            self.set_update_state(job, UpdateState::Failed, Some(UpdateError::Timeout))?;
+            job.state = UpdateState::Failed;
+            job.error = Some(UpdateError::Timeout);
+            job.updated_ms = now;
+        }
+        Ok(())
+    }
+
     pub(super) fn agent_updates(&self) -> Result<Vec<AgentUpdateStatus>> {
-        self.state
+        let mut jobs = self
+            .state
             .storage()
             .sql()
             .exec(
                 "SELECT * FROM agent_updates ORDER BY requested_ms DESC, server_id",
                 None,
             )?
-            .to_array()
+            .to_array::<AgentUpdateStatus>()?;
+        for job in &mut jobs {
+            self.check_expiry(job)?;
+        }
+        Ok(jobs)
     }
 
     fn agent_update(&self, id: &str) -> Result<Option<AgentUpdateStatus>> {
-        Ok(self
+        let mut job = self
             .state
             .storage()
             .sql()
@@ -50,7 +71,11 @@ impl Hub {
             )?
             .to_array::<AgentUpdateStatus>()?
             .into_iter()
-            .next())
+            .next();
+        if let Some(row) = &mut job {
+            self.check_expiry(row)?;
+        }
+        Ok(job)
     }
 
     pub(super) async fn request_updates(&self, mut req: Request) -> Result<Response> {
@@ -133,34 +158,37 @@ impl Hub {
             servers.push(server);
         }
         let now = auth::now_ms();
-        for server in &servers {
-            if self.agent_update(&server.id)?.is_some_and(|job| {
-                job.repo == repo && job.version == input.version && active(job.state)
-            }) {
-                continue;
+        super::schema::transaction(&self.state.storage(), || {
+            for server in &servers {
+                if self.agent_update(&server.id)?.is_some_and(|job| {
+                    job.repo == repo && job.version == input.version && active(job.state)
+                }) {
+                    continue;
+                }
+                let mut random = [0_u8; 16];
+                getrandom::fill(&mut random)
+                    .map_err(|_| Error::RustError("Cannot generate update ID".into()))?;
+                let job_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+                let current = server.agent_version.as_deref().and_then(release::version);
+                let target = release::version(&input.version);
+                let (state, failure) = if current.is_some() && current == target {
+                    (UpdateState::Succeeded, None)
+                } else if current > target {
+                    (UpdateState::Failed, Some(UpdateError::Downgrade))
+                } else {
+                    (UpdateState::Queued, None)
+                };
+                self.state.storage().sql().exec(
+                    "INSERT INTO agent_updates (server_id,job_id,repo,version,state,error,requested_ms,updated_ms)
+                     VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(server_id) DO UPDATE SET
+                     job_id=excluded.job_id,repo=excluded.repo,version=excluded.version,state=excluded.state,
+                     error=excluded.error,requested_ms=excluded.requested_ms,updated_ms=excluded.updated_ms",
+                    vec![server.id.as_str().into(),job_id.into(),repo.as_str().into(),input.version.as_str().into(),
+                        state_name(state).into(),error_name(failure)?.into(),now.into(),now.into()],
+                )?;
             }
-            let mut random = [0_u8; 16];
-            getrandom::fill(&mut random)
-                .map_err(|_| Error::RustError("Cannot generate update ID".into()))?;
-            let job_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-            let current = server.agent_version.as_deref().and_then(release::version);
-            let target = release::version(&input.version);
-            let (state, failure) = if current.is_some() && current == target {
-                (UpdateState::Succeeded, None)
-            } else if current > target {
-                (UpdateState::Failed, Some(UpdateError::Downgrade))
-            } else {
-                (UpdateState::Queued, None)
-            };
-            self.state.storage().sql().exec(
-                "INSERT INTO agent_updates (server_id,job_id,repo,version,state,error,requested_ms,updated_ms)
-                 VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(server_id) DO UPDATE SET
-                 job_id=excluded.job_id,repo=excluded.repo,version=excluded.version,state=excluded.state,
-                 error=excluded.error,requested_ms=excluded.requested_ms,updated_ms=excluded.updated_ms",
-                vec![server.id.as_str().into(),job_id.into(),repo.as_str().into(),input.version.as_str().into(),
-                    state_name(state).into(),error_name(failure)?.into(),now.into(),now.into()],
-            )?;
-        }
+            Ok(())
+        })?;
         for ws in self.state.get_websockets_with_tag(TAG_AGENT) {
             let Some(mut conn) =
                 agent_conn(&ws).filter(|conn| !conn.closing && conn.hello_received)
@@ -307,29 +335,21 @@ impl Hub {
         self.set_update_state(&job, state, failure)
     }
 
-    pub(super) fn maintain_updates(&self, now: i64) -> Result<()> {
+    pub(super) fn maintain_updates(&self) -> Result<()> {
         for job in self
             .agent_updates()?
             .into_iter()
-            .filter(|job| active(job.state))
+            .filter(|j| j.state == UpdateState::Queued)
         {
-            let expired = match job.state {
-                UpdateState::Queued => now.saturating_sub(job.requested_ms) > QUEUED_TTL_MS,
-                UpdateState::Accepted => now.saturating_sub(job.updated_ms) > ACCEPTED_TTL_MS,
-                _ => false,
-            };
-            if expired {
-                self.set_update_state(&job, UpdateState::Failed, Some(UpdateError::Timeout))?;
+            for ws in self
+                .state
+                .get_websockets_with_tag(&super::tag_for(&job.server_id))
+            {
+                if let Some(mut conn) = agent_conn(&ws).filter(|c| !c.closing && c.hello_received) {
+                    self.deliver_update(&ws, &mut conn)?;
+                    save(&ws, conn)?;
+                }
             }
-        }
-        for ws in self.state.get_websockets_with_tag(TAG_AGENT) {
-            let Some(mut conn) =
-                agent_conn(&ws).filter(|conn| !conn.closing && conn.hello_received)
-            else {
-                continue;
-            };
-            self.deliver_update(&ws, &mut conn)?;
-            save(&ws, conn)?;
         }
         Ok(())
     }

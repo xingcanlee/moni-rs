@@ -21,7 +21,7 @@ pub(super) struct ServerRow {
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.trim().is_empty()
+    !name.trim().is_empty() && name.len() <= 256
 }
 
 impl Hub {
@@ -39,7 +39,7 @@ impl Hub {
     fn status(&self, row: ServerRow) -> Result<ServerStatus> {
         let mut live = None;
         for ws in self.state.get_websockets_with_tag(&super::tag_for(&row.id)) {
-            if let Some(mut conn) = agent_conn(&ws).filter(|c| !c.closing) {
+            if let Some(mut conn) = agent_conn(&ws).filter(|c| !c.closing && c.hello_received) {
                 self.refresh_traffic(&ws, &mut conn)?;
                 live = Some(conn);
                 break;
@@ -48,7 +48,7 @@ impl Hub {
         let traffic_month = live
             .as_ref()
             .map(|c| c.traffic_month.clone())
-            .unwrap_or_else(|| self.safe_traffic_month(&row.id));
+            .unwrap_or_else(|| self.offline_total(&row.id));
         let alerts_firing = self.firing_count(&row.id)?;
         Ok(ServerStatus {
             id: row.id,
@@ -92,13 +92,13 @@ impl Hub {
             return error::bad_request("Expected a server name and optional id");
         };
         if !valid_name(&input.name) {
-            return error::bad_request("Name must not be empty");
+            return error::bad_request("Name must contain 1–256 bytes");
         }
         let id = if let Some(id) = input.id {
             if !auth::valid_id(&id) {
                 return error::bad_request("Id must match [a-z0-9-]{1,32}");
             }
-            if self.server_row(&id)?.is_some() {
+            if self.id_taken(&id)? {
                 return error::error(409, ApiErrorCode::Conflict, "Server id already exists");
             }
             id
@@ -106,7 +106,7 @@ impl Hub {
             let base = slug(&input.name);
             let mut candidate = base.clone();
             let mut suffix = 2u64;
-            while self.server_row(&candidate)?.is_some() {
+            while self.id_taken(&candidate)? {
                 let tail = format!("-{suffix}");
                 let prefix: String = base
                     .chars()
@@ -128,9 +128,7 @@ impl Hub {
                 auth::now_ms().into(),
             ],
         )?;
-        if self.state.storage().get_alarm().await?.is_none() {
-            self.schedule_alarm().await?;
-        }
+        self.ensure_alarm_soon().await?;
         let row = self.server_row(&id)?.ok_or("Created server is missing")?;
         let server = self.status(row)?;
         self.broadcast(&DashboardEvent::ServerUpsert {
@@ -148,7 +146,7 @@ impl Hub {
         }
         if let Some(name) = input.name {
             if !valid_name(&name) {
-                return error::bad_request("Name must not be empty");
+                return error::bad_request("Name must contain 1–256 bytes");
             }
             self.state.storage().sql().exec(
                 "UPDATE servers SET name = ? WHERE id = ?",
@@ -177,29 +175,101 @@ impl Hub {
         Response::from_json(&TokenResponse { token })
     }
 
+    fn id_taken(&self, id: &str) -> Result<bool> {
+        let sql = self.state.storage().sql();
+        Ok(self.server_row(id)?.is_some()
+            || !sql
+                .exec(
+                    "SELECT k FROM meta WHERE k=?",
+                    vec![format!("purge:{id}").into()],
+                )?
+                .to_array::<serde_json::Value>()?
+                .is_empty())
+    }
+
+    // Deleting a full 90-day history at once can exhaust the day's remaining write quota.
+    fn purge_history(&self, id: &str, mut budget: usize) -> Result<bool> {
+        let sql = self.state.storage().sql();
+        for table in ["metrics_1m", "metrics_1h"] {
+            let rows = sql
+                .exec(
+                    &format!(
+                        "DELETE FROM {table} WHERE server_id=?1 AND ts_ms IN
+                    (SELECT ts_ms FROM {table} WHERE server_id=?1 ORDER BY ts_ms LIMIT ?2)"
+                    ),
+                    vec![id.into(), (budget as i64).into()],
+                )?
+                .rows_written();
+            budget = budget.saturating_sub(rows);
+            if budget == 0 {
+                return Ok(sql
+                    .exec(
+                        "SELECT server_id FROM metrics_1m WHERE server_id=?1
+                      UNION ALL SELECT server_id FROM metrics_1h WHERE server_id=?1 LIMIT 1",
+                        vec![id.into()],
+                    )?
+                    .to_array::<serde_json::Value>()?
+                    .is_empty());
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn purge_next(&self) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Pending {
+            v: String,
+        }
+        let sql = self.state.storage().sql();
+        let ids = sql
+            .exec(
+                "SELECT v FROM meta WHERE k GLOB 'purge:*' ORDER BY k LIMIT 1",
+                None,
+            )?
+            .to_array::<Pending>()?;
+        if let Some(row) = ids.first()
+            && self.purge_history(&row.v, 192)?
+        {
+            sql.exec(
+                "DELETE FROM meta WHERE k=?",
+                vec![format!("purge:{}", row.v).into()],
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn delete_server(&self, id: &str) -> Result<Response> {
         if self.server_row(id)?.is_none() {
             return error::not_found();
         }
-        self.revoke_connections(id)?;
-        let sql = self.state.storage().sql();
-        for table in [
-            "alert_rules",
-            "alert_state",
-            "alert_events",
-            "notification_queue",
-            "metrics_1m",
-            "metrics_1h",
-            "dirty_hours",
-            "agent_updates",
-        ] {
-            sql.exec(
-                &format!("DELETE FROM {table} WHERE server_id = ?"),
-                vec![id.into()],
-            )?;
-        }
-        sql.exec("DELETE FROM servers WHERE id = ?", vec![id.into()])?;
+        super::schema::transaction(&self.state.storage(), || {
+            let sql = self.state.storage().sql();
+            for table in [
+                "alert_rules",
+                "alert_state",
+                "alert_events",
+                "notification_queue",
+                "dirty_hours",
+                "agent_updates",
+            ] {
+                sql.exec(
+                    &format!("DELETE FROM {table} WHERE server_id = ?"),
+                    vec![id.into()],
+                )?;
+            }
+            if !self.purge_history(id, 128)? {
+                sql.exec(
+                    "INSERT INTO meta(k,v) VALUES(?,?)",
+                    vec![format!("purge:{id}").into(), id.into()],
+                )?;
+            }
+            sql.exec("DELETE FROM servers WHERE id = ?", vec![id.into()])?;
+            Ok(())
+        })?;
         *self.rules_cache.borrow_mut() = None;
+        self.offline_traffic.borrow_mut().remove(id);
+        self.week_cache.borrow_mut().remove(id);
+        self.revoke_connections(id)?;
         self.broadcast(&DashboardEvent::ServerRemoved { id: id.into() });
         Response::empty().map(|r| r.with_status(204))
     }

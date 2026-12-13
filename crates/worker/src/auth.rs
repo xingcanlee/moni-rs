@@ -128,21 +128,16 @@ pub fn valid_session(value: &str, key: &str, now: i64) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn is_admin(req: &Request, secrets: &Secrets) -> bool {
-    if bearer(req).is_some_and(|value| secret_eq(&value, &secrets.password)) {
-        return true;
-    }
-    req.headers()
-        .get("cookie")
-        .ok()
-        .flatten()
-        .is_some_and(|cookies| {
-            cookies
-                .split(';')
-                .filter_map(|c| c.trim().split_once('='))
-                .any(|(name, value)| {
-                    name == "moni_session" && valid_session(value, &secrets.session_key, now_ms())
-                })
+pub(crate) fn cookie_expiry(req: &Request, secrets: &Secrets) -> Option<i64> {
+    let cookies = req.headers().get("cookie").ok().flatten()?;
+    cookies
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find_map(|(name, value)| {
+            if name != "moni_session" || !valid_session(value, &secrets.session_key, now_ms()) {
+                return None;
+            }
+            value.split_once('.')?.0.parse().ok()
         })
 }
 

@@ -2,6 +2,7 @@
 
 mod alerts;
 mod appearance;
+mod connections;
 mod data;
 mod schema;
 mod servers;
@@ -13,14 +14,13 @@ use std::{
     time::Duration,
 };
 
-use moni_protocol::api::{ApiErrorCode, DashboardEvent, LoginRequest, MetricsFrame, Traffic};
-use moni_protocol::{AgentMessage, CLOSE_INCOMPATIBLE, HubMessage, PROTOCOL_VERSION};
+use moni_protocol::api::{ApiErrorCode, LoginRequest, MetricsFrame, Traffic};
 use serde::{Deserialize, Serialize};
 use worker::*;
 
 use crate::{
-    auth::{self, H_ADMIN, H_COUNTRY, H_SERVER_ID, H_TOKEN_HASH, now_ms},
-    error, logic, report_interval,
+    auth::{self, H_ADMIN, now_ms},
+    error, logic,
 };
 
 const TAG_AGENT: &str = "agent";
@@ -33,7 +33,10 @@ const ALARM_PERIOD_MS: i64 = 30_000;
 #[allow(clippy::large_enum_variant)]
 enum Attachment {
     Agent(AgentConn),
-    Dash { closing: bool },
+    Dash {
+        closing: bool,
+        expires_ms: Option<i64>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -49,6 +52,7 @@ struct AgentConn {
     report_interval_s: u32,
     report_grace_until_ms: Option<i64>,
     hello_received: bool,
+    edge_country: Option<String>,
     update_repo: Option<String>,
     update_sent_job_id: Option<String>,
     update_sent_ms: Option<i64>,
@@ -95,27 +99,33 @@ pub struct Hub {
     login_failures: RefCell<logic::LoginFailures>,
     rules_cache: RefCell<Option<Vec<moni_protocol::api::AlertRule>>>,
     alarm_check_ms: Cell<Option<i64>>,
+    offline_traffic: RefCell<HashMap<String, CachedTraffic>>,
+    week_cache: RefCell<HashMap<String, (i64, Vec<moni_protocol::api::HistoryPoint>)>>,
 }
 
 impl DurableObject for Hub {
     fn new(state: State, env: Env) -> Self {
-        if schema::migrate(&state.storage()).is_err() {
-            console_error!("Hub schema migration failed");
-        }
         let hub = Self {
             state,
             env,
             login_failures: RefCell::default(),
             rules_cache: RefCell::default(),
             alarm_check_ms: Cell::new(None),
+            offline_traffic: RefCell::default(),
+            week_cache: RefCell::default(),
         };
-        if hub.rules().is_err() {
+        if schema::migrate(&hub.state.storage()).is_err() {
+            console_error!("Hub schema migration failed");
+        } else if hub.rules().is_err() {
             console_error!("Hub alert rule loading failed");
         }
         hub
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
+        if let Err(err) = schema::ready(&self.state.storage().sql()) {
+            return error::finish(Err(err));
+        }
         let is_test = req.path() == "/api/alerts/test";
         let result = self.route(req).await;
         if !is_test && let Err(error) = self.dispatch_notifications() {
@@ -129,145 +139,7 @@ impl DurableObject for Hub {
         ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
-        let Some(mut conn) = agent_conn(&ws).filter(|c| !c.closing) else {
-            return Ok(());
-        };
-        let WebSocketIncomingMessage::String(text) = message else {
-            return Ok(());
-        };
-        if text.len() > 16_384 {
-            self.on_disconnect(&ws)?;
-            ws.close(Some(1009), Some("message too large"))?;
-            return Ok(());
-        }
-        let message = match serde_json::from_str::<AgentMessage>(&text) {
-            Ok(message) => message,
-            Err(error) => {
-                let now = now_ms();
-                if logic::warning_due(conn.parse_warn_ms, now) {
-                    console_warn!(
-                        "Invalid Agent message server={}: {}",
-                        conn.server_id,
-                        logic::safe_parse_error(&error)
-                    );
-                    conn.parse_warn_ms = Some(now);
-                    save(&ws, conn)?;
-                }
-                return Ok(());
-            }
-        };
-        conn.last_seen_ms = now_ms();
-        conn.report_grace_until_ms = None;
-        self.heal_alarm(conn.last_seen_ms).await;
-        self.refresh_traffic(&ws, &mut conn)?;
-        match message {
-            AgentMessage::Hello {
-                protocol,
-                agent_version,
-                host,
-                update_repo,
-                country,
-            } => {
-                if conn.hello_received {
-                    self.on_disconnect(&ws)?;
-                    ws.close(Some(1008), Some("duplicate Hello"))?;
-                    return Ok(());
-                }
-                if protocol != PROTOCOL_VERSION {
-                    self.on_disconnect(&ws)?;
-                    ws.close(Some(CLOSE_INCOMPATIBLE), Some("incompatible protocol"))?;
-                    return Ok(());
-                }
-                // Bound untrusted metadata before storage; no host data is kept in attachments.
-                if serde_json::to_string(&host)?.len() > 8192
-                    || agent_version.len() > 128
-                    || update_repo
-                        .as_deref()
-                        .is_some_and(|repo| !moni_protocol::release::valid_repo(repo))
-                {
-                    self.on_disconnect(&ws)?;
-                    ws.close(Some(1009), Some("host metadata too large"))?;
-                    return Ok(());
-                }
-                // The Agent sees its own interface address, which a proxy or tunnel hides from
-                // Cloudflare, so its answer replaces the edge's guess made at connect time.
-                let country = logic::country_code(country.as_deref());
-                self.state.storage().sql().exec(
-                    "UPDATE servers SET host_json = ?, agent_version = ?, country = COALESCE(?, country) WHERE id = ?",
-                    vec![
-                        serde_json::to_string(&host)?.into(),
-                        agent_version.as_str().into(),
-                        country.into(),
-                        conn.server_id.as_str().into(),
-                    ],
-                )?;
-                conn.hello_received = true;
-                conn.update_repo = update_repo;
-                conn.report_interval_s = self.desired_report_interval();
-                ws.send(&HubMessage::Welcome {
-                    server_id: conn.server_id.clone(),
-                    report_interval_s: conn.report_interval_s,
-                })?;
-                self.confirm_update(&conn.server_id, &agent_version)?;
-                self.deliver_update(&ws, &mut conn)?;
-                save(&ws, conn.clone())?;
-                self.broadcast(&DashboardEvent::Online {
-                    id: conn.server_id.clone(),
-                    agent_version: Some(agent_version),
-                    host: Some(host),
-                });
-                self.upsert_event(&conn.server_id)?;
-            }
-            AgentMessage::Metrics(frame) => {
-                conn.latest = Some(frame.clone());
-                self.evaluate_metrics(&mut conn, &frame)?;
-                save(&ws, conn.clone())?;
-                self.broadcast(&DashboardEvent::Metrics {
-                    id: conn.server_id,
-                    frame,
-                });
-            }
-            AgentMessage::Rollup(rollup) => {
-                let stored = match self.store_rollup(&mut conn, &rollup).and_then(|stored| {
-                    save(&ws, conn.clone())?;
-                    Ok(stored)
-                }) {
-                    Ok(stored) => stored,
-                    Err(error) => {
-                        console_error!(
-                            "Hub rollup persistence failed server={}: {}",
-                            conn.server_id,
-                            error
-                        );
-                        if let Err(error) = self.on_disconnect(&ws) {
-                            console_error!("Hub disconnect after rollup failure failed: {}", error);
-                        }
-                        ws.close(Some(1011), Some("rollup persistence failed"))?;
-                        return Err(error);
-                    }
-                };
-                if stored {
-                    self.broadcast(&DashboardEvent::Traffic {
-                        id: conn.server_id,
-                        traffic: conn.traffic_month.into(),
-                    });
-                }
-                ws.send(&HubMessage::Ack {
-                    minute_ms: rollup.minute_ms,
-                })?;
-            }
-            AgentMessage::UpdateStatus {
-                job_id,
-                version,
-                state,
-                error,
-            } => {
-                self.receive_update_status(&conn, &job_id, &version, state, error)?;
-                save(&ws, conn)?;
-            }
-        }
-        self.dispatch_notifications()?;
-        Ok(())
+        self.handle_message(ws, message).await
     }
 
     async fn websocket_close(
@@ -288,6 +160,14 @@ impl DurableObject for Hub {
 
     async fn alarm(&self) -> Result<Response> {
         // Reschedule before fallible work so a bad row or connection cannot stop maintenance.
+        if schema::ready(&self.state.storage().sql()).is_err() {
+            self.state
+                .storage()
+                .set_alarm(Duration::from_secs(300))
+                .await?;
+            return Response::from_json(&"schema unavailable");
+        }
+        self.expire_dashboards(None);
         let had_agents = self.has_agents();
         let scheduled = match self.schedule_alarm().await {
             Ok(()) => true,
@@ -310,23 +190,27 @@ impl DurableObject for Hub {
                 let _ = ws.close(Some(4000), Some("stale"));
             }
         }
-        if let Err(error) = self.evaluate_offline(now) {
+        let next_due = self.evaluate_offline(now).unwrap_or_else(|error| {
             console_error!("Hub offline alerts failed: {}", error);
-        }
+            Some(now + ALARM_PERIOD_MS)
+        });
         if let Err(error) = self.dispatch_notifications() {
             console_error!("Hub notification dispatch failed: {}", error);
         }
         if let Err(error) = self.maintain(now) {
             console_error!("Hub maintenance failed: {}", error);
         }
-        if let Err(error) = self.maintain_updates(now) {
+        if let Err(error) = self.maintain_updates() {
             console_error!("Hub update maintenance failed: {}", error);
         }
-        if (!scheduled || had_agents != self.has_agents())
-            && let Err(error) = self.schedule_alarm().await
-        {
-            console_error!("Hub alarm scheduling failed: {}", error);
-            return Err(error);
+        let has_agents = self.has_agents();
+        let normal = if has_agents { ALARM_PERIOD_MS } else { 300_000 };
+        let delay = next_due.map_or(normal, |due| (due - now).clamp(1000, normal));
+        if !scheduled || had_agents != has_agents || delay < normal {
+            self.state
+                .storage()
+                .set_alarm(Duration::from_millis(delay as u64))
+                .await?;
         }
         Response::from_json(&"ok")
     }
@@ -334,14 +218,20 @@ impl DurableObject for Hub {
 
 impl Hub {
     async fn route(&self, req: Request) -> Result<Response> {
-        schema::ready(&self.state.storage().sql())?;
         let path = req.path();
         match (req.method(), path.as_str()) {
             (Method::Post, "/api/auth/login") => self.login(req).await,
-            (Method::Get, "/ws/agent") => self.accept_agent(req).await,
-            (Method::Get, "/ws/dashboard") => {
-                self.accept_dash(req.headers().get(H_ADMIN)?.is_some())
+            (Method::Post, "/api/auth/logout") => {
+                let exp = req
+                    .headers()
+                    .get(H_ADMIN)?
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .ok_or("Missing session")?;
+                self.expire_dashboards(Some(exp));
+                Response::empty().map(|res| res.with_status(204))
             }
+            (Method::Get, "/ws/agent") => self.accept_agent(req).await,
+            (Method::Get, "/ws/dashboard") => self.accept_dash(req.headers().get(H_ADMIN)?),
             (Method::Get, "/api/alerts/rules") => Response::from_json(&self.rules()?),
             (Method::Post, "/api/alerts/rules") => self.create_rule(req).await,
             (Method::Get, "/api/alerts/active") => Response::from_json(&self.active_alerts()?),
@@ -386,7 +276,19 @@ impl Hub {
 
     async fn login(&self, mut req: Request) -> Result<Response> {
         let secrets = auth::Secrets::load(&self.env).ok_or("Missing secrets")?;
-        let Ok(input) = req.json::<LoginRequest>().await else {
+        use futures_util::StreamExt;
+        let Ok(mut stream) = req.stream() else {
+            return error::bad_request("Expected a password");
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if body.len().saturating_add(chunk.len()) > 4096 {
+                return error::error(413, ApiErrorCode::BadRequest, "Login request exceeds 4 KiB");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let Ok(input) = serde_json::from_slice::<LoginRequest>(&body) else {
             return error::bad_request("Expected a password");
         };
         let ip = req
@@ -419,6 +321,20 @@ impl Hub {
             .await
     }
 
+    async fn ensure_alarm_soon(&self) -> Result<()> {
+        let storage = self.state.storage();
+        if storage
+            .get_alarm()
+            .await?
+            .is_none_or(|t| t > now_ms() + ALARM_PERIOD_MS)
+        {
+            storage
+                .set_alarm(Duration::from_millis(ALARM_PERIOD_MS as u64))
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn heal_alarm(&self, now: i64) {
         if self
             .alarm_check_ms
@@ -438,230 +354,6 @@ impl Hub {
         .await;
         if let Err(error) = result {
             console_error!("Hub alarm recovery failed: {}", error);
-        }
-    }
-
-    async fn accept_agent(&self, req: Request) -> Result<Response> {
-        let Some(id) = req.headers().get(H_SERVER_ID)? else {
-            return error::unauthorized();
-        };
-        let Some(hash) = req.headers().get(H_TOKEN_HASH)? else {
-            return error::unauthorized();
-        };
-        let Some(row) = self.server_row(&id)? else {
-            return error::unauthorized();
-        };
-        if !auth::secret_eq(&hash, &row.token_hash) {
-            return error::unauthorized();
-        }
-
-        let tag = tag_for(&id);
-        for old in self.state.get_websockets_with_tag(&tag) {
-            if let Some(mut conn) = agent_conn(&old).filter(|c| !c.closing) {
-                // Mark before close so the later callback cannot announce the replacement offline.
-                conn.closing = true;
-                save(&old, conn)?;
-            }
-            let _ = old.close(Some(4002), Some("replaced by new connection"));
-        }
-        let pair = WebSocketPair::new()?;
-        self.state
-            .accept_websocket_with_tags(&pair.server, &[TAG_AGENT, &tag]);
-        let now = now_ms();
-        save(
-            &pair.server,
-            AgentConn {
-                server_id: id.clone(),
-                last_seen_ms: now,
-                closing: false,
-                latest: None,
-                parse_warn_ms: None,
-                pending: HashMap::new(),
-                pending_warn_ms: None,
-                traffic_month: self.safe_traffic_month(&id),
-                report_interval_s: report_interval(&self.env),
-                report_grace_until_ms: None,
-                hello_received: false,
-                update_repo: None,
-                update_sent_job_id: None,
-                update_sent_ms: None,
-                update_attempts: 0,
-            },
-        )?;
-        // Geolocation rides along with the connect write, so it costs no extra row write.
-        let country = logic::country_code(req.headers().get(H_COUNTRY)?.as_deref());
-        self.state.storage().sql().exec(
-            "UPDATE servers SET last_seen_ms = ?, country = COALESCE(?, country) WHERE id = ?",
-            vec![now.into(), country.into(), id.as_str().into()],
-        )?;
-        self.broadcast(&DashboardEvent::Online {
-            id: id.clone(),
-            agent_version: row.agent_version,
-            host: row
-                .host_json
-                .and_then(|json| serde_json::from_str(&json).ok()),
-        });
-        self.resolve_server_alerts(&id, true)?;
-        self.upsert_event(&id)?;
-        let alarm = self.state.storage().get_alarm().await?;
-        if alarm.is_none_or(|t| t > now + 2 * ALARM_PERIOD_MS) {
-            self.schedule_alarm().await?;
-        }
-        Response::from_websocket(pair.client)
-    }
-
-    fn accept_dash(&self, admin: bool) -> Result<Response> {
-        let servers = self.snapshot()?;
-        let snapshot = if admin {
-            DashboardEvent::Snapshot {
-                servers,
-                alerts: self.active_alerts()?,
-            }
-        } else {
-            DashboardEvent::Snapshot {
-                servers: servers.into_iter().map(logic::redact_server).collect(),
-                alerts: Vec::new(),
-            }
-        };
-        let pair = WebSocketPair::new()?;
-        // The tag, not instance state, records the audience so it survives hibernation.
-        let tag = if admin { TAG_DASH } else { TAG_PUBLIC };
-        self.state.accept_websocket_with_tags(&pair.server, &[tag]);
-        if let Err(error) = (|| {
-            pair.server
-                .serialize_attachment(Attachment::Dash { closing: false })?;
-            pair.server.send(&snapshot)
-        })() {
-            let _ = pair
-                .server
-                .serialize_attachment(Attachment::Dash { closing: true });
-            let _ = pair.server.close(Some(1011), Some("snapshot failed"));
-            return Err(error);
-        }
-        self.sync_report_intervals();
-        Response::from_websocket(pair.client)
-    }
-
-    fn on_disconnect(&self, ws: &WebSocket) -> Result<()> {
-        if matches!(
-            ws.deserialize_attachment()?,
-            Some(Attachment::Dash { closing: false })
-        ) {
-            // Close callbacks can still see their socket in get_websockets_with_tag.
-            ws.serialize_attachment(Attachment::Dash { closing: true })?;
-            self.sync_report_intervals();
-            return Ok(());
-        }
-        let Some(mut conn) = agent_conn(ws).filter(|c| !c.closing) else {
-            return Ok(());
-        };
-        conn.closing = true;
-        let id = conn.server_id.clone();
-        let last_seen_ms = conn.last_seen_ms;
-        save(ws, conn)?;
-        if self
-            .state
-            .get_websockets_with_tag(&tag_for(&id))
-            .iter()
-            .any(|other| agent_conn(other).is_some_and(|c| !c.closing))
-        {
-            return Ok(());
-        }
-        self.state.storage().sql().exec(
-            "UPDATE servers SET last_seen_ms = ? WHERE id = ?",
-            vec![last_seen_ms.into(), id.as_str().into()],
-        )?;
-        self.broadcast(&DashboardEvent::Offline { id, last_seen_ms });
-        Ok(())
-    }
-
-    fn idle_report_interval(&self) -> u32 {
-        crate::var_u32(&self.env, "REPORT_IDLE_INTERVAL_S", 30).max(report_interval(&self.env))
-    }
-
-    fn desired_report_interval(&self) -> u32 {
-        let has_viewers = [TAG_DASH, TAG_PUBLIC].into_iter().any(|tag| {
-            self.state.get_websockets_with_tag(tag).iter().any(|ws| {
-                matches!(
-                    ws.deserialize_attachment().ok().flatten(),
-                    Some(Attachment::Dash { closing: false })
-                )
-            })
-        });
-        if has_viewers {
-            report_interval(&self.env)
-        } else {
-            self.idle_report_interval()
-        }
-    }
-
-    fn update_report_interval(
-        &self,
-        ws: &WebSocket,
-        conn: &mut AgentConn,
-        interval: u32,
-    ) -> Result<()> {
-        let previous = conn.report_interval_s;
-        if !conn.hello_received || previous == interval {
-            return Ok(());
-        }
-        ws.send(&HubMessage::SetReportInterval {
-            report_interval_s: interval,
-        })?;
-        // A faster period must allow a fresh sample; viewer churn must not keep a dead agent alive.
-        let grace = logic::agent_deadline(conn.last_seen_ms, previous)
-            .max(logic::agent_deadline(now_ms(), interval))
-            .max(conn.report_grace_until_ms.unwrap_or(0))
-            .min(logic::agent_deadline(
-                conn.last_seen_ms,
-                self.idle_report_interval(),
-            ));
-        conn.report_interval_s = interval;
-        conn.report_grace_until_ms = Some(grace);
-        Ok(())
-    }
-
-    fn sync_report_intervals(&self) {
-        let interval = self.desired_report_interval();
-        for ws in self.state.get_websockets_with_tag(TAG_AGENT) {
-            let Some(mut conn) = agent_conn(&ws).filter(|c| !c.closing) else {
-                continue;
-            };
-            if !conn.hello_received || conn.report_interval_s == interval {
-                continue;
-            }
-            if let Err(error) = self
-                .update_report_interval(&ws, &mut conn, interval)
-                .and_then(|()| save(&ws, conn))
-            {
-                console_error!("Hub report interval update failed: {}", error);
-                let _ = self.on_disconnect(&ws);
-                let _ = ws.close(Some(1011), Some("report interval update failed"));
-            }
-        }
-    }
-
-    fn broadcast(&self, event: &DashboardEvent) {
-        let Ok(json) = serde_json::to_string(event) else {
-            return;
-        };
-        for ws in self.state.get_websockets_with_tag(TAG_DASH) {
-            let _ = ws.send_with_str(&json);
-        }
-        let public = self.state.get_websockets_with_tag(TAG_PUBLIC);
-        if public.is_empty() {
-            return;
-        }
-        let redacted = match logic::public_view(event) {
-            logic::PublicView::Same => json,
-            logic::PublicView::Redacted(event) => match serde_json::to_string(&event) {
-                Ok(json) => json,
-                Err(_) => return,
-            },
-            logic::PublicView::Hidden => return,
-        };
-        for ws in public {
-            let _ = ws.send_with_str(&redacted);
         }
     }
 }

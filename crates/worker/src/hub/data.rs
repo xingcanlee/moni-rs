@@ -139,6 +139,9 @@ impl Hub {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             values,
         )?;
+        if hour < logic::bucket(now, HOUR_MS) {
+            self.week_cache.borrow_mut().remove(id);
+        }
         let traffic = &mut conn.traffic_month;
         if rollup.minute_ms >= traffic.since_ms
             && logic::month_start(rollup.minute_ms) == traffic.since_ms
@@ -163,32 +166,52 @@ impl Hub {
             return error::not_found();
         }
         let now = now_ms();
-        let query = if plan.step_ms == 600_000 {
-            format!(
-                "SELECT (ts_ms/600000)*600000 AS ts_ms, {AGGREGATES}
-                FROM metrics_1m WHERE server_id = ? AND ts_ms >= ? AND ts_ms <= ?
-                GROUP BY ts_ms/600000 ORDER BY ts_ms"
-            )
+        let start = now - plan.duration_ms;
+        let points = if plan.step_ms == 600_000 {
+            self.week_points(id, start, now)?
         } else {
-            format!(
-                "SELECT ts_ms, {COLUMNS} FROM {} WHERE server_id = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms",
-                plan.table
-            )
+            self.state.storage().sql().exec(
+                &format!("SELECT ts_ms, {COLUMNS} FROM {} WHERE server_id = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms", plan.table),
+                vec![id.into(), start.into(), now.into()],
+            )?.to_array::<HistoryPoint>()?
         };
-        let points = self
-            .state
-            .storage()
-            .sql()
-            .exec(
-                &query,
-                vec![id.into(), (now - plan.duration_ms).into(), now.into()],
-            )?
-            .to_array::<HistoryPoint>()?;
         Response::from_json(&History {
             range: plan.range,
             step_ms: plan.step_ms as u64,
             points,
         })
+    }
+
+    // Only the two partial hours change as the window slides. Rebuild on late data or eviction.
+    fn week_points(&self, id: &str, start: i64, now: i64) -> Result<Vec<HistoryPoint>> {
+        let query = format!(
+            "SELECT (ts_ms/600000)*600000 AS ts_ms, {AGGREGATES}
+             FROM metrics_1m WHERE server_id = ? AND ts_ms >= ? AND ts_ms < ?
+             GROUP BY ts_ms/600000 ORDER BY ts_ms"
+        );
+        let read = |from: i64, to: i64| {
+            self.state
+                .storage()
+                .sql()
+                .exec(&query, vec![id.into(), from.into(), to.into()])?
+                .to_array::<HistoryPoint>()
+        };
+        let first = logic::bucket(start, HOUR_MS) + HOUR_MS;
+        let last = logic::bucket(now, HOUR_MS);
+        let mut points = read(start, first)?;
+        let mut cache = self.week_cache.borrow_mut();
+        if let Some((_, middle)) = cache.get(id).filter(|(hour, _)| *hour == last) {
+            points.extend_from_slice(middle);
+        } else {
+            let middle = read(first, last)?;
+            points.extend_from_slice(&middle);
+            if cache.len() >= 8 {
+                cache.clear();
+            }
+            cache.insert(id.to_owned(), (last, middle));
+        }
+        points.extend(read(last, now + 1)?);
+        Ok(points)
     }
 
     pub(super) fn traffic_month(&self, id: &str) -> Result<CachedTraffic> {
@@ -238,6 +261,20 @@ impl Hub {
         })
     }
 
+    // Offline totals are immutable until reconnect, month change or retention maintenance.
+    pub(super) fn offline_total(&self, id: &str) -> CachedTraffic {
+        if let Some(t) = self.offline_traffic.borrow().get(id)
+            && t.since_ms == logic::month_start(now_ms())
+        {
+            return t.clone();
+        }
+        let total = self.safe_traffic_month(id);
+        self.offline_traffic
+            .borrow_mut()
+            .insert(id.to_owned(), total.clone());
+        total
+    }
+
     pub(super) fn safe_traffic_month(&self, id: &str) -> CachedTraffic {
         self.traffic_month(id).unwrap_or_else(|error| {
             console_error!("Hub traffic calculation failed server={}: {}", id, error);
@@ -285,6 +322,8 @@ impl Hub {
         let servers = sql
             .exec("SELECT id FROM servers", None)?
             .to_array::<IdRow>()?;
+        self.offline_traffic.borrow_mut().clear();
+        self.week_cache.borrow_mut().clear();
         let dirty = sql
             .exec("SELECT server_id, hour_ms FROM dirty_hours", None)?
             .to_array::<DirtyHour>()?;
@@ -331,6 +370,7 @@ impl Hub {
             SELECT id FROM alert_events ORDER BY id DESC LIMIT -1 OFFSET 1000)",
             vec![(now - 90 * logic::DAY_MS).into()],
         )?;
+        self.purge_next()?;
         sql.exec(
             "INSERT INTO meta (k,v) VALUES ('last_hourly_ms', ?)
             ON CONFLICT(k) DO UPDATE SET v = excluded.v",

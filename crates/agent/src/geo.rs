@@ -10,7 +10,7 @@ use tokio_rustls::TlsConnector;
 
 use crate::config::country_code;
 
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE: u64 = 16 * 1024;
 
 /// Each lookup names the address explicitly, so a proxy carrying the request cannot substitute
@@ -71,6 +71,14 @@ pub fn public(addr: &IpAddr) -> bool {
 
 /// Resolves the first address any provider can place; `None` defers to Cloudflare.
 pub async fn locate(addresses: &[IpAddr]) -> Option<String> {
+    // Location is optional and must not consume the updater's health-check window.
+    timeout(Duration::from_secs(5), lookup(addresses))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn lookup(addresses: &[IpAddr]) -> Option<String> {
     for addr in addresses {
         for (host, path) in PROVIDERS {
             let path = path.replace("{ip}", &addr.to_string());

@@ -4,6 +4,7 @@ use moni_protocol::MinuteRollup;
 use std::time::Duration;
 use tokio::time::Instant;
 
+const MAX_IN_FLIGHT: usize = 32;
 const ACK_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub struct PendingQueue {
@@ -40,8 +41,10 @@ impl PendingQueue {
 
     pub fn take_unsent(&mut self) -> Vec<MinuteRollup> {
         let now = Instant::now();
+        // Only the oldest window is eligible, including retries of unacknowledged minutes.
         self.entries
             .values_mut()
+            .take(MAX_IN_FLIGHT)
             .filter_map(|(rollup, sent)| {
                 if sent.is_some_and(|at| now.duration_since(at) < ACK_TIMEOUT) {
                     return None;
@@ -89,6 +92,18 @@ mod tests {
         queue.resend_all();
         let minutes: Vec<_> = queue.take_unsent().iter().map(|r| r.minute_ms).collect();
         assert_eq!(minutes, [0, 120_000]);
+    }
+
+    #[test]
+    fn replay_window_advances_only_on_ack() {
+        let mut q = PendingQueue::new(NonZeroUsize::new(80).unwrap());
+        for i in 0..80 {
+            q.insert(minute(i * 60_000, 60));
+        }
+        assert_eq!(q.take_unsent().len(), MAX_IN_FLIGHT);
+        assert!(q.take_unsent().is_empty());
+        q.ack(0);
+        assert_eq!(q.take_unsent(), [minute(MAX_IN_FLIGHT as i64 * 60_000, 60)]);
     }
 
     #[test]

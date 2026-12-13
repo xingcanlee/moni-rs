@@ -10,6 +10,28 @@ pub enum Action {
     Resolved,
 }
 
+fn percentage(metric: AlertMetric) -> bool {
+    matches!(
+        metric,
+        AlertMetric::Cpu | AlertMetric::Mem | AlertMetric::Swap | AlertMetric::Disk
+    )
+}
+
+pub fn valid_thresholds(rule: &AlertRule) -> bool {
+    if rule.metric == AlertMetric::Offline {
+        return true;
+    }
+    let valid = |v: f64| v.is_finite() && v >= 0.0 && (!percentage(rule.metric) || v <= 100.0);
+    valid(rule.threshold)
+        && rule.recover_threshold.is_none_or(|r| {
+            valid(r)
+                && match rule.op {
+                    AlertOp::Gt => r <= rule.threshold,
+                    AlertOp::Lt => r >= rule.threshold,
+                }
+        })
+}
+
 pub fn evaluate(
     rule: &AlertRule,
     value: f64,
@@ -17,7 +39,7 @@ pub fn evaluate(
     firing: bool,
     now_ms: i64,
 ) -> Action {
-    if !rule.enabled {
+    if !rule.enabled || !valid_thresholds(rule) {
         return if firing { Action::Resolved } else { Action::Ok };
     }
     if !value.is_finite() {
@@ -33,8 +55,9 @@ pub fn evaluate(
             AlertOp::Lt => rule.threshold * 1.1,
         });
         let recovered = match rule.op {
-            AlertOp::Gt => value < recover,
-            AlertOp::Lt => value > recover,
+            // At a physical boundary there is no strictly lower/higher reading to wait for.
+            AlertOp::Gt => value < recover || value == 0.0,
+            AlertOp::Lt => value > recover || (percentage(rule.metric) && value == 100.0),
         };
         return if recovered {
             Action::Resolved
@@ -100,6 +123,35 @@ mod tests {
         assert_eq!(evaluate(&r, 91.0, Some(1000), false, 6000), Action::Firing);
         assert_eq!(evaluate(&r, 90.0, Some(1000), false, 6000), Action::Ok);
         assert_eq!(evaluate(&r, 91.0, None, false, 7000), Action::Pending(7000));
+    }
+
+    #[test]
+    fn reject_overlapping_or_out_of_range_conditions() {
+        let mut r = rule();
+        for threshold in [-1.0, 101.0, f64::NAN] {
+            r.threshold = threshold;
+            assert!(!valid_thresholds(&r));
+        }
+        r.threshold = 15.0;
+        r.recover_threshold = Some(25.0);
+        assert!(!valid_thresholds(&r));
+        assert_eq!(evaluate(&r, 20.0, None, false, 100), Action::Ok);
+        r.op = AlertOp::Lt;
+        assert!(valid_thresholds(&r));
+        r.recover_threshold = Some(10.0);
+        assert!(!valid_thresholds(&r));
+    }
+
+    #[test]
+    fn recovery_at_physical_limits() {
+        let mut r = rule();
+        r.threshold = 0.0;
+        assert_eq!(evaluate(&r, 0.0, None, true, 0), Action::Resolved);
+        r.op = AlertOp::Lt;
+        r.threshold = 95.0;
+        assert_eq!(evaluate(&r, 100.0, None, true, 0), Action::Resolved);
+        r.metric = AlertMetric::Load1;
+        assert_eq!(evaluate(&r, 100.0, None, true, 0), Action::KeepFiring);
     }
 
     #[test]

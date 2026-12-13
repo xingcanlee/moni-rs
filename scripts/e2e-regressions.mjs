@@ -44,6 +44,7 @@ export async function regressions({ api, admin, socket, hello, event, poll, base
       ['other-regression', `fixture-${i}`, now]);
   }
   let measured = (await metrics()).last;
+  assert.ok(!measured.queries.some(q => q.query.includes('notification_queue')));
   assert.ok(measured.rowsRead <= 1, JSON.stringify(measured));
   assert.ok(measured.rowsRead <= baseline + 1, 'A primary-key range may visit one boundary row');
   const otherRows = measured.rowsRead;
@@ -100,7 +101,7 @@ export async function regressions({ api, admin, socket, hello, event, poll, base
   await test('recreate');
   assert.deepEqual(await snapshot([...tables, 'agent_updates']), upgraded, 'v5 recreation is idempotent');
   await sql("DELETE FROM agent_updates WHERE server_id='regression'");
-  await metrics();
+  await test('alarm');
   assert.equal((await sql('SELECT count(*) AS n FROM notification_queue'))[0].n, 0);
   await sql("DELETE FROM alert_state WHERE rule_id LIKE 'fixture-%'");
   for (const table of ['metrics_1m', 'metrics_1h', 'dirty_hours']) {
@@ -112,6 +113,7 @@ export async function regressions({ api, admin, socket, hello, event, poll, base
     else await sql("UPDATE meta SET v=? WHERE k='schema_version'", [version]);
     await test('recreate');
     await api('/api/servers', 500, { headers: admin });
+    await test('alarm');
     assert.deepEqual(await snapshot(), supported, 'Unsupported or unversioned data is not rewritten');
     const stored = await sql("SELECT v FROM meta WHERE k='schema_version'");
     assert.deepEqual(stored, version === null ? [] : [{ v: version }]);
@@ -123,12 +125,11 @@ export async function regressions({ api, admin, socket, hello, event, poll, base
   const notice = JSON.stringify({ event: 'firing', rule: { id: 'fixture' },
     server: { id: 'regression' }, value: 50, ts_ms: now });
   await sql("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<26) INSERT INTO notification_queue(server_id,notification_json) SELECT 'regression',? FROM n", [notice]);
-  const batch = (await metrics()).last;
-  assert.ok(batch.rowsRead <= 50, JSON.stringify(batch));
+  await test('alarm');
   assert.equal((await sql('SELECT count(*) AS n FROM notification_queue'))[0].n, 2);
   await test('alarm');
   assert.equal((await sql('SELECT count(*) AS n FROM notification_queue'))[0].n, 0);
-  console.log(`Notification queue bound: 26 pending, Metrics rowsRead=${batch.rowsRead}; Alarm drained the rest`);
+  console.log(`Notification queue bound: 26 pending, 24 claimed; Alarm drained the rest`);
 
   // Two scheduling failures must reject; maintenance failure must still leave the next alarm set.
   await test('delete-alarm');

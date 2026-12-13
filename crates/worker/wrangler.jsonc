@@ -10,6 +10,9 @@
     // 只有 API / WS 走 Worker，静态资源请求免费且不计入 Worker 请求数
     "run_worker_first": ["/api/*", "/ws/*"]
   },
+  "ratelimits": [
+    { "name": "EDGE_LIMIT", "namespace_id": "694112", "simple": { "limit": 60, "period": 60 } }
+  ],
   "durable_objects": {
     "bindings": [{ "name": "HUB", "class_name": "Hub" }]
   },
@@ -21,8 +24,9 @@
     "RETENTION_MINUTE_DAYS": "7",
     "RETENTION_HOUR_DAYS": "90",
     "AGENT_RELEASE_REPO": "",
-    // 允许未登录访客只读查看总览与历史（已脱敏）；设为 "false" 则整站需要登录
-    "PUBLIC_DASHBOARD": "true"
+    "AGENT_RELEASE_VERSION": "",
+    // 允许未登录访客只读查看总览与历史（已脱敏）；设为 "true" 启用
+    "PUBLIC_DASHBOARD": "false"
   },
   "observability": { "enabled": true }
 }

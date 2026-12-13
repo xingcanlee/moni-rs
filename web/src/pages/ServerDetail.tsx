@@ -97,9 +97,11 @@ function useNeighbours(id: string, servers: ReadonlyMap<string, ServerStatus>) {
 }
 
 export function ServerDetail({ id, admin }: { id: string; admin: boolean }) {
-  const { ready, servers, alerts } = useLive();
+  const ready = useLive((state) => state.ready);
+  const servers = useLive((state) => state.directory);
+  const alerts = useLive((state) => state.alerts);
+  const s = useLive((state) => state.servers.get(id));
   const now = useNow();
-  const s = servers.get(id);
   const [range, setRange] = useState<HistoryRange>("24h");
   // Keep the query a result belongs to, so a failed switch never shows another query's data.
   const [loaded, setLoaded] = useState<{ key: string; history: History } | null>(null);
@@ -109,7 +111,8 @@ export function ServerDetail({ id, admin }: { id: string; admin: boolean }) {
   const { prev, next } = useNeighbours(id, servers);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey || e.ctrlKey || e.metaKey || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.target instanceof Element && e.target.closest('input, textarea, select, button, [contenteditable], [role="tablist"], [role="radiogroup"]')) return;
       const to = e.key === "ArrowLeft" ? prev : e.key === "ArrowRight" ? next : undefined;
       if (to) navigate({ page: "server", id: to.id });
     };
@@ -121,29 +124,38 @@ export function ServerDetail({ id, admin }: { id: string; admin: boolean }) {
   const history = loaded?.key === queryKey ? loaded.history : null;
 
   useEffect(() => {
-    let alive = true;
-    const key = `${id}\u0000${range}`;
-    const load = () => {
+    const minutes = { "1h": 1, "6h": 1, "24h": 5, "7d": 10, "30d": 60, "90d": 60 }[range];
+    const controller = new AbortController();
+    const { signal } = controller;
+    let due = 0;
+    let timer: number | undefined;
+    async function refresh() {
+      if (document.hidden || signal.aborted || Date.now() < due) return;
+      due = Infinity;
       setLoading(true);
-      api
-        .history(id, range)
-        .then((h) => {
-          if (!alive) return;
-          setLoaded({ key, history: h });
-          setError("");
-        })
-        .catch((e) => alive && setError(`${range} 历史加载失败：${errorText(e)}`))
-        .finally(() => alive && setLoading(false));
-    };
+      try {
+        const result = await api.history(id, range, signal);
+        if (signal.aborted) return;
+        setLoaded({ key: queryKey, history: result });
+        setError("");
+        due = Date.now() + minutes * 60_000;
+      } catch (e) {
+        if (signal.aborted) return;
+        setError(`${range} 历史加载失败：${errorText(e)}`);
+        due = Date.now() + 60_000;
+      }
+      setLoading(false);
+      timer = window.setTimeout(refresh, due - Date.now());
+    }
     setError("");
-    load();
-    // Minute rollups land once a minute; refresh short ranges accordingly.
-    const t = range === "1h" || range === "6h" ? window.setInterval(load, 60_000) : undefined;
+    void refresh();
+    document.addEventListener("visibilitychange", refresh);
     return () => {
-      alive = false;
-      window.clearInterval(t);
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [id, range]);
+  }, [id, range, queryKey]);
 
   const charts = useMemo(() => {
     if (!history) return null;

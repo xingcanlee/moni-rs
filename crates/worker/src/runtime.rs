@@ -124,7 +124,12 @@ fn config(env: &Env) -> AppConfig {
             .var("AGENT_RELEASE_REPO")
             .ok()
             .map(|v| v.to_string())
-            .filter(|v| !v.is_empty()),
+            .filter(|v| moni_protocol::release::valid_repo(v)),
+        agent_release_version: env
+            .var("AGENT_RELEASE_VERSION")
+            .ok()
+            .map(|v| v.to_string())
+            .filter(|v| v.starts_with('v') && moni_protocol::release::version(v).is_some()),
         retention: Retention {
             minute_days: var_u32(env, "RETENTION_MINUTE_DAYS", 7),
             hour_days: var_u32(env, "RETENTION_HOUR_DAYS", 90),
@@ -134,6 +139,12 @@ fn config(env: &Env) -> AppConfig {
             webhook: env.secret("WEBHOOK_URL").is_ok(),
         },
     }
+}
+
+async fn limited(req: &Request, env: &Env, category: &str) -> Result<bool> {
+    let limiter = env.rate_limiter("EDGE_LIMIT")?;
+    let ip = req.headers().get("CF-Connecting-IP")?.unwrap_or_default();
+    Ok(!limiter.limit(format!("{category}:{ip}")).await?.success)
 }
 
 async fn route(req: Request, env: Env) -> Result<Response> {
@@ -182,13 +193,38 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         }
         // The Hub needs only the keyed hash, never the original credential.
         req.headers_mut()?.delete("authorization")?;
+        req.headers_mut()?.delete("cookie")?;
         return to_hub(req, &env).await;
     }
     let login = path == "/api/auth/login" && req.method() == Method::Post;
-    let bearer_admin = auth::bearer(&req).is_some_and(|v| auth::secret_eq(&v, &secrets.password));
-    let admin = auth::is_admin(&req, &secrets);
+    let bearer = auth::bearer(&req);
+    if (login || bearer.is_some()) && limited(&req, &env, "auth").await? {
+        return error::error(
+            429,
+            ApiErrorCode::RateLimited,
+            "Too many authentication requests",
+        );
+    }
+    let bearer_admin = bearer.is_some_and(|v| match env.secret("ADMIN_API_TOKEN") {
+        Ok(token) => {
+            let token = token.to_string();
+            token.len() >= 32 && auth::secret_eq(&v, &token)
+        }
+        Err(_) => auth::secret_eq(&v, &secrets.password),
+    });
+    let expiry = auth::cookie_expiry(&req, &secrets);
+    let admin = bearer_admin || expiry.is_some();
+    req.headers_mut()?.delete("authorization")?;
+    req.headers_mut()?.delete("cookie")?;
     if !login && !admin {
         if public_dashboard(&env) && logic::public_route(req.method() == Method::Get, &path) {
+            if limited(&req, &env, "public").await? {
+                return error::error(
+                    429,
+                    ApiErrorCode::RateLimited,
+                    "Too many dashboard requests",
+                );
+            }
             if path == "/ws/dashboard" {
                 if !is_upgrade(&req) {
                     return error::bad_request("Expected WebSocket upgrade");
@@ -217,10 +253,20 @@ async fn route(req: Request, env: Env) -> Result<Response> {
         return error::error(415, ApiErrorCode::BadRequest, "Expected application/json");
     }
     if login {
+        if !logic::json_content_type(req.headers().get("content-type")?.as_deref()) {
+            return error::error(415, ApiErrorCode::BadRequest, "Expected application/json");
+        }
         return to_hub(req, &env).await;
     }
     match (req.method(), path.as_str()) {
         (Method::Post, "/api/auth/logout") => {
+            if let Some(exp) = expiry {
+                req.headers_mut()?.set(auth::H_ADMIN, &exp.to_string())?;
+                let closed = to_hub(req.clone_mut()?, &env).await?;
+                if closed.status_code() != 204 {
+                    return Ok(closed);
+                }
+            }
             auth::session_response(&req, &secrets.session_key, true)
         }
         (Method::Get, "/api/auth/me") => Response::from_json(&AuthMeResponse {
@@ -231,7 +277,10 @@ async fn route(req: Request, env: Env) -> Result<Response> {
             error::bad_request("Expected WebSocket upgrade")
         }
         (Method::Get, "/ws/dashboard") => {
-            req.headers_mut()?.set(auth::H_ADMIN, "1")?;
+            req.headers_mut()?.set(
+                auth::H_ADMIN,
+                &expiry.map_or_else(|| "bearer".to_string(), |v| v.to_string()),
+            )?;
             to_hub(req, &env).await
         }
         (Method::Put, "/api/appearance") => {

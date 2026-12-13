@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use worker::{
     Result, SqlStorage, Storage, js_sys,
-    wasm_bindgen::{JsCast, JsValue, closure::Closure},
+    wasm_bindgen::{JsCast, JsValue, closure::ScopedClosure},
 };
 
 const VERSION: &str = "5";
@@ -26,16 +26,19 @@ pub(super) fn ready(sql: &SqlStorage) -> Result<()> {
 }
 
 pub(super) fn migrate(storage: &Storage) -> Result<()> {
+    transaction(storage, || migrate_schema(&storage.sql()))
+}
+
+pub(super) fn transaction(storage: &Storage, mut run: impl FnMut() -> Result<()>) -> Result<()> {
     let raw = storage.as_raw();
     let transaction = js_sys::Reflect::get(raw, &JsValue::from_str("transactionSync"))?
         .dyn_into::<js_sys::Function>()
         .map_err(|_| {
             worker::Error::RustError("Synchronous storage transactions unavailable".into())
         })?;
-    let sql = storage.sql();
-    // Throw across the JS callback so a caught migration error cannot commit partial initialization.
-    let callback =
-        Closure::once_assert_unwind_safe(move || migrate_schema(&sql).map_err(JsValue::from));
+    // Propagate errors through the JS callback so transactionSync rolls back before Rust handles them.
+    let mut execute = || run().map_err(JsValue::from);
+    let callback = ScopedClosure::<dyn FnMut() -> std::result::Result<(), JsValue>>::borrow_mut_assert_unwind_safe(&mut execute);
     transaction.call1(raw, callback.as_ref())?;
     Ok(())
 }

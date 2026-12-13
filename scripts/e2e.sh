@@ -61,7 +61,9 @@ config.main = path.join(path.dirname(target), "worker.mjs");
 config.assets.directory = path.join(path.dirname(target), "assets");
 delete config.build;
 config.vars.E2E_RUN_ID = path.basename(path.dirname(target));
+config.vars.PUBLIC_DASHBOARD = 'true';
 config.vars.ADMIN_PASSWORD = 'e2e-admin-password';
+config.ratelimits[0].simple.limit = 2000; // scripted CLI uses one IP for the entire suite
 config.vars.AUTH_SECRET = 'e2e-signing-secret-at-least-32-bytes-long';
 fs.writeFileSync(target, JSON.stringify(config));
 JS
@@ -346,7 +348,7 @@ try {
   const alertSnapshot = await event(alertDash, 'snapshot');
   assert.equal(alertSnapshot.alerts.find(a => a.rule_id === rule.id).value, 50);
   assert.equal(alertSnapshot.servers.find(s => s.id === collision.server.id).alerts_firing, 1);
-  await patchRule(rule.id, { threshold: 1000 });
+  await patchRule(rule.id, { threshold: 100 });
   fixture.ws.send(JSON.stringify(cpuFrame));
   await alertEvent('resolved');
   assert.deepEqual(await (await api('/api/alerts/active', 200, { headers: admin })).json(), []);
@@ -593,10 +595,10 @@ print('hourly aggregation, dirty hours and per-server retention passed')
   await event(renewed, 'welcome');
   const replacement = socket('/ws/agent', { Authorization: `Bearer ${rotated.token}` });
   await hello(replacement, 0);
-  assert.equal(await renewed.closed, 4002);
   assert.equal(await replacement.closed, 4001);
   const finalAgent = socket('/ws/agent', { Authorization: `Bearer ${rotated.token}` });
   await hello(finalAgent);
+  assert.equal(await renewed.closed, 4002);
   await event(finalAgent, 'welcome');
   finalAgent.ws.send(JSON.stringify({ type: 'rollup', minute_ms: 60_000, samples: 1, cpu_avg: 0, cpu_max: 0,
     mem_used_avg: 0, mem_total: 0, swap_used_avg: 0, swap_total: 0, disk_used: 0, disk_total: 0,
@@ -611,8 +613,13 @@ print('hourly aggregation, dirty hours and per-server retention passed')
   assert.deepEqual(await (await api('/api/alerts/events?limit=200', 200, { headers: admin })).json(), []);
   await api(`/api/servers/${server.id}`, 404, { method: 'DELETE', headers: admin });
   await api('/api/debug', 404, { headers: admin });
+  const logoutDash = socket('/ws/dashboard', { Cookie });
+  await event(logoutDash, 'snapshot');
+  logoutDash.ws.send('{"type":"ready"}');
+  await api('/__test/recreate', 200, { method: 'POST', body: {} });
   const logout = await api('/api/auth/logout', 204, { method: 'POST', headers: { Cookie, Origin: base } });
   assert.match(logout.headers.get('set-cookie'), /Max-Age=0/);
+  assert.equal(await Promise.race([logoutDash.closed, pause(5000)]), 4003, 'Logout closes the admin socket after recreation');
   // Keep the failures together: hibernation is allowed to discard the in-memory limiter.
   const failures = await Promise.all(Array.from({ length: 11 }, async () => {
     const response = await fetch(base + '/api/auth/login', { method: 'POST',

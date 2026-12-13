@@ -190,11 +190,7 @@ where
             ));
         }
     };
-    info!(
-        report_interval_s,
-        configured_interval_s = config.interval,
-        "connected; Hello/Welcome complete"
-    );
+    info!(report_interval_s, "connected; Hello/Welcome complete");
     if config.update_repo.is_some() {
         let directory = update_directory.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -258,7 +254,10 @@ where
                 send_pending(socket, state).await?;
             }
             message = receive(socket) => match message? {
-                HubMessage::Ack { minute_ms } => state.queue.borrow_mut().ack(minute_ms),
+                HubMessage::Ack { minute_ms } => {
+                    state.queue.borrow_mut().ack(minute_ms);
+                    send_pending(socket, state).await?;
+                }
                 HubMessage::Update { job_id, version, repo } => {
                     let error = update::validate(config, &job_id, &version, &repo).err();
                     if let Some(error) = error {

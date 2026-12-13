@@ -81,6 +81,7 @@ async function harness(idle) {
       modulesRoot: directory,
       rootPath: directory,
       compatibilityDate: '2026-10-01',
+      ratelimits: { EDGE_LIMIT: { namespace_id: '694112', simple: { limit: 60, period: 60 } } },
       durableObjects: { HUB: { className: 'Hub', useSQLite: true } },
       durableObjectsPersist: join(directory, 'state'),
       bindings: {

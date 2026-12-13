@@ -1,14 +1,14 @@
 #!/bin/sh
-# 首装：sudo sh install-agent.sh --server wss://<host>/ws/agent --token mn_xxx --repo owner/repo
+# 首装：sudo sh install-agent.sh --server wss://<host>/ws/agent --token-stdin --repo owner/repo
 set -eu
 export LC_ALL=C
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 fail() { echo "moni-agent: $*" >&2; exit 1; }
 usage() {
-  echo 'Usage: install-agent.sh [--server URL] [--token TOKEN] [--repo OWNER/REPO] [--interval SECONDS] [--version vX.Y.Z]'
+  echo 'Usage: install-agent.sh [--server URL] [--token-stdin | --token TOKEN] [--repo OWNER/REPO] [--interval SECONDS] [--version vX.Y.Z]'
   echo '       [--update-public-key FILE] [--auto-update]'
-  echo '       First installation requires --server, --token and --repo; reinstall preserves omitted settings.'
+  echo '       First installation requires --server, a token and --repo; reinstall preserves omitted settings.'
   echo '       The bundled public key is pinned on first installation; --update-public-key explicitly replaces it.'
   echo '       install-agent.sh --uninstall'
 }
@@ -16,6 +16,7 @@ usage() {
 REPO=
 SERVER=
 TOKEN=
+TOKEN_STDIN=false
 INTERVAL=
 VERSION=
 UPDATE_PUBLIC_KEY=
@@ -36,6 +37,7 @@ while [ "$#" -gt 0 ]; do
         --update-public-key) UPDATE_PUBLIC_KEY=$2 ;;
       esac
       shift 2 ;;
+    --token-stdin) TOKEN_STDIN=true; shift ;;
     --auto-update) AUTO_UPDATE=true; shift ;;
     --uninstall)
       [ "$arg_count" -eq 1 ] || fail '--uninstall must be used alone'
@@ -79,9 +81,29 @@ if [ "$UNINSTALL" = true ]; then
 fi
 
 if [ -n "$SERVER" ]; then
-  case "$SERVER" in ws://?*|wss://?*) ;; *) fail '--server must be a ws:// or wss:// URL' ;; esac
+  case "$SERVER" in
+    wss://?*) ;;
+    ws://*) printf '%s\n' "$SERVER" | grep -Eq '^ws://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/|$)' || fail 'remote servers require wss://' ;;
+    *) fail 'expected a WebSocket URL' ;;
+  esac
   # EnvironmentFile values must not introduce quotes, escapes or additional lines.
   case "$SERVER" in *[![:graph:]]*|*\"*|*\'*|*\\*) fail '--server contains unsupported characters' ;; esac
+fi
+if [ "$TOKEN_STDIN" = true ]; then
+  [ -z "$TOKEN" ] || fail 'choose one token source'
+  if [ -t 0 ]; then
+    printf 'Agent token: ' >&2
+    saved_tty=$(stty -g)
+    trap 'stty "$saved_tty"' EXIT
+    trap 'exit 130' INT HUP TERM
+    stty -echo
+  fi
+  IFS= read -r TOKEN && [ -n "$TOKEN" ] || fail 'missing agent token'
+  if [ -t 0 ]; then
+    stty "$saved_tty"
+    trap - EXIT INT HUP TERM
+    printf '\n' >&2
+  fi
 fi
 if [ -n "$TOKEN" ]; then
   case "$TOKEN" in mn_?*) ;; *) fail '--token must be a moni token (mn_...)' ;; esac
@@ -139,7 +161,6 @@ if [ -f "$ENV_FILE" ]; then
   [ -n "$TOKEN" ] || grep -q '^[[:space:]]*MONI_TOKEN=' "$ENV_FILE" || fail 'existing configuration requires --token'
 else
   [ -n "$SERVER" ] && [ -n "$TOKEN" ] || fail 'first installation requires --server and --token'
-  if [ -z "$INTERVAL" ]; then INTERVAL=2; fi
 fi
 if [ -n "$KEY_SOURCE" ]; then
   [ ! -L "$KEY_SOURCE" ] && [ -f "$KEY_SOURCE" ] || fail 'public key file not found or unsafe'

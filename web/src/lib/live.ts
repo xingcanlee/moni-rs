@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { ActiveAlert, DashboardEvent, ServerStatus } from "@/api/generated";
-import { api, UNAUTHORIZED_EVENT } from "@/lib/api";
+import { api, ApiError, UNAUTHORIZED_EVENT } from "@/lib/api";
 
 export type ConnState = "connecting" | "open" | "closed";
 
@@ -9,6 +9,8 @@ export type LiveState = {
   /** True once the first snapshot has arrived. */
   ready: boolean;
   servers: ReadonlyMap<string, ServerStatus>;
+  /** Stable across samples for navigation and server administration. */
+  directory: ReadonlyMap<string, ServerStatus>;
   alerts: readonly ActiveAlert[];
   /** Recent live frames per server (client memory only) for card sparklines. */
   recent: ReadonlyMap<string, readonly RecentPoint[]>;
@@ -17,13 +19,25 @@ export type LiveState = {
 export type RecentPoint = { ts: number; cpu: number; rx: number; tx: number };
 const RECENT_MAX = 90;
 
-const EMPTY: LiveState = { conn: "closed", ready: false, servers: new Map(), alerts: [], recent: new Map() };
+const EMPTY: LiveState = { conn: "closed", ready: false, servers: new Map(), directory: new Map(), alerts: [], recent: new Map() };
 let state: LiveState = EMPTY;
 const listeners = new Set<() => void>();
 
-function set(next: Partial<LiveState>) {
-  state = { ...state, ...next };
+let pendingFrame = 0;
+function notify() {
+  pendingFrame = 0;
   listeners.forEach((l) => l());
+}
+
+function set(next: Partial<LiveState>, sample = false) {
+  if (next.servers && !sample) next.directory = next.servers;
+  state = { ...state, ...next };
+  if (sample) {
+    if (!pendingFrame) pendingFrame = requestAnimationFrame(notify);
+  } else {
+    cancelAnimationFrame(pendingFrame);
+    notify();
+  }
 }
 
 const alertKey = (a: ActiveAlert) => `${a.rule_id}\u0000${a.server_id}`;
@@ -39,8 +53,9 @@ function apply(ev: DashboardEvent) {
   switch (ev.type) {
     case "snapshot": {
       // Keep sparkline history across reconnects for servers that still exist.
-      const recent = new Map([...state.recent].filter(([id]) => ev.servers.some((s) => s.id === id)));
-      set({ ready: true, servers: new Map(ev.servers.map((s) => [s.id, s])), alerts: ev.alerts, recent });
+      const servers = new Map(ev.servers.map((s) => [s.id, s]));
+      const recent = new Map([...state.recent].filter(([id]) => servers.has(id)));
+      set({ ready: true, servers, alerts: ev.alerts, recent });
       return;
     }
     case "server_upsert": {
@@ -73,7 +88,7 @@ function apply(ev: DashboardEvent) {
         const points = [...(state.recent.get(ev.id) ?? []), { ts: f.ts_ms, cpu: f.cpu_pct, rx: f.net_rx_bps, tx: f.net_tx_bps }];
         const recent = new Map(state.recent);
         recent.set(ev.id, points.slice(-RECENT_MAX));
-        set({ servers, recent });
+        set({ servers, recent }, true);
         return;
       }
       set({ servers });
@@ -84,7 +99,7 @@ function apply(ev: DashboardEvent) {
       if (!prev) return;
       const servers = new Map(state.servers);
       servers.set(ev.id, { ...prev, traffic_month: ev.traffic });
-      set({ servers });
+      set({ servers }, true);
       return;
     }
     case "alert": {
@@ -106,7 +121,7 @@ function apply(ev: DashboardEvent) {
 let ws: WebSocket | null = null;
 let retryMs = 1000;
 let retryTimer: number | undefined;
-let wanted = false;
+let wanted: "admin" | "public" | null = null;
 
 function open() {
   if (!wanted) return;
@@ -116,43 +131,53 @@ function open() {
   let opened = false;
   set({ conn: "connecting" });
   sock.onopen = () => {
+    if (ws !== sock) return;
+    // A receive-only hibernatable socket can delay the server's close frame until the first send.
+    sock.send('{"type":"ready"}');
     opened = true;
     retryMs = 1000;
     set({ conn: "open" });
   };
   sock.onmessage = (e) => {
+    if (ws !== sock) return;
     try {
       apply(JSON.parse(e.data as string) as DashboardEvent);
     } catch (err) {
       console.warn("bad dashboard event", err);
     }
   };
-  sock.onclose = () => {
+  sock.onclose = (e) => {
     if (ws !== sock) return;
     ws = null;
     set({ conn: "closed" });
     if (!wanted) return;
-    // A rejected handshake may mean the session expired; the API client raises the
-    // unauthorized event on 401, which drops the app back to the public (or login) view.
-    if (!opened) void api.me().catch(() => window.dispatchEvent(new Event(UNAUTHORIZED_EVENT)));
+    if (e.code === 4003) {
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+      return;
+    }
+    if (!opened && wanted === "admin") void api.me().catch((err) => {
+      if (wanted === "admin" && !ws && err instanceof ApiError && err.status === 401)
+        window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    });
     retryTimer = window.setTimeout(open, retryMs + Math.random() * 500);
     retryMs = Math.min(retryMs * 2, 30_000);
   };
 }
 
-export function connectLive() {
+export function connectLive(role: "admin" | "public") {
   if (wanted) return;
-  wanted = true;
+  wanted = role;
   open();
 }
 
 export function disconnectLive() {
-  wanted = false;
+  wanted = null;
   window.clearTimeout(retryTimer);
   ws?.close();
   ws = null;
   state = EMPTY;
-  listeners.forEach((l) => l());
+  cancelAnimationFrame(pendingFrame);
+  notify();
 }
 
 /** Reconnect immediately (e.g. tab became visible again) instead of waiting out the backoff. */
@@ -164,12 +189,11 @@ export function nudgeLive() {
   }
 }
 
-export function useLive(): LiveState {
-  return useSyncExternalStore(
-    (cb) => {
-      listeners.add(cb);
-      return () => listeners.delete(cb);
-    },
-    () => state,
-  );
+function subscribe(cb: () => void) {
+  listeners.add(cb);
+  return () => { listeners.delete(cb); };
+}
+
+export function useLive<T>(select: (snapshot: LiveState) => T): T {
+  return useSyncExternalStore(subscribe, () => select(state));
 }

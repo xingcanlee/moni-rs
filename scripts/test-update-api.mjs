@@ -23,7 +23,7 @@ async function poll(check, label) {
   throw new Error(`Timed out: ${label}`);
 }
 
-async function harness(releaseRepo = repo) {
+async function harness(releaseRepo = repo, extra = {}, limit = 60) {
   const directory = await mkdtemp(join(tmpdir(), 'moni-updates-'));
   const peers = [];
   let mf;
@@ -37,6 +37,7 @@ async function harness(releaseRepo = repo) {
     RETENTION_HOUR_DAYS: '90',
     ...(releaseRepo == null ? {} : { AGENT_RELEASE_REPO: releaseRepo }),
     E2E_RUN_ID: 'update-api',
+    ...extra,
   };
   const options = () => convertV4MiniflareOptions({
     modules: [
@@ -47,6 +48,7 @@ async function harness(releaseRepo = repo) {
     modulesRoot: directory,
     rootPath: directory,
     compatibilityDate: '2026-10-01',
+    ratelimits: { EDGE_LIMIT: { namespace_id: '694112', simple: { limit, period: 60 } } },
     durableObjects: { HUB: { className: 'Hub', useSQLite: true } },
     durableObjectsPersist: join(directory, 'state'),
     bindings,
@@ -210,6 +212,39 @@ async function rollupRetries() {
   } finally { await h.dispose(); }
 }
 
+async function historyBudget() {
+  const h = await harness();
+  try {
+    const server = await h.create('history');
+    const hour = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+    const first = hour - 167 * 3_600_000;
+    await h.sql(`WITH RECURSIVE seq(t) AS (VALUES(?) UNION ALL SELECT t+60000 FROM seq WHERE t<?)
+      INSERT INTO metrics_1m(server_id,ts_ms,rx_bytes) SELECT 'history',t,10 FROM seq`, [first, hour - 60_000]);
+    const read = async path => (await h.api(path, 200, { headers: admin })).json();
+    const cost = async () => (await h.test('stats')).fetchReads;
+    const history = () => read('/api/servers/history/history?range=7d');
+    const cold = await history();
+    const coldReads = await cost();
+    assert.equal(cold.points.length, 167 * 6);
+    assert.deepEqual(await history(), cold);
+    const warmReads = await cost();
+    assert.ok(warmReads < 300 && coldReads > 10_000);
+    await read('/api/servers');
+    await read('/api/servers');
+    assert.ok(await cost() < 20, 'Offline snapshot reuses monthly totals');
+    const peer = await h.socket(server.token);
+    await h.hello(peer);
+    await h.send(peer, { type: 'rollup', minute_ms: first, samples: 60, cpu_avg: 10, cpu_max: 20,
+      mem_used_avg: 1, mem_total: 10, swap_used_avg: 1, swap_total: 10, disk_used: 1,
+      disk_total: 10, rx_bytes: 110, tx_bytes: 10, rx_bps_max: 10, tx_bps_max: 1, load1_avg: 1 });
+    await h.event(peer, 'ack');
+    assert.equal((await history()).points[0].rx_bytes, 200, 'Late correction invalidates the middle buckets');
+    await h.test('recreate');
+    assert.equal((await history()).points[0].rx_bytes, 200);
+    console.log(`ok: seven-day history reads ${coldReads} cold / ${warmReads} warm, corrections survive recreation`);
+  } finally { await h.dispose(); }
+}
+
 async function welcomeValidation() {
   const h = await harness();
   try {
@@ -235,7 +270,7 @@ async function welcomeValidation() {
     }
     const failedStore = await h.create('hello-write-failed');
     const invalid = await h.socket(failedStore.token);
-    await h.test('faults', { sql: 'UPDATE servers SET host_json' });
+    await h.test('faults', { sql: 'UPDATE servers SET last_seen_ms = ?, host_json' });
     await h.send(invalid, { type: 'hello', protocol: 3, agent_version: '0.1.0', host });
     assert.equal(invalid.messages.filter(message => message.type === 'welcome').length, 0,
       'A failed Hello database write must not confirm Agent health');
@@ -425,12 +460,14 @@ async function updateTimeouts() {
     await h.alarm();
     assert.equal((await h.jobs())[0].error, 'timeout', 'Accepted upgrade expires after ten minutes');
 
-    await h.create('offline-timeout');
+    const offline = await h.create('offline-timeout');
     await h.update({ version: 'v0.2.0', server_ids: ['offline-timeout'] });
     await h.sql('UPDATE agent_updates SET requested_ms=? WHERE server_id=?',
       [Date.now() - 86_401_000, 'offline-timeout']);
     await h.test('recreate');
-    await h.alarm();
+    const overdue = await h.socket(offline.token);
+    await h.hello(overdue, '0.1.0', repo);
+    assert.ok(!overdue.received.includes('update'), 'Never deliver expired jobs before the next Alarm');
     const expired = (await h.jobs()).find(job => job.server_id === 'offline-timeout');
     assert.equal(expired.state, 'failed');
     assert.equal(expired.error, 'timeout');
@@ -438,7 +475,95 @@ async function updateTimeouts() {
   } finally { await h.dispose(); }
 }
 
-const scenarios = [sessionRotation, rollupRetries, welcomeValidation, updateAuthorization, updateValidation,
+async function authBoundaries() {
+  const apiToken = 'dedicated-test-api-token-with-32-bytes';
+  const h = await harness(repo, { ADMIN_API_TOKEN: apiToken, PUBLIC_DASHBOARD: 'false' }, 4);
+  try {
+    await h.api('/api/auth/me', 401, { headers: admin });
+    await h.api('/api/auth/me', 200, { headers: { Authorization: 'Bearer ' + apiToken } });
+    await h.api('/api/auth/login', 413, { method: 'POST', body: { password: 'x'.repeat(4096) } });
+    const response = await h.api('/api/auth/login', 204, { method: 'POST', body: { password } });
+    assert.ok(response.headers.get('set-cookie'));
+    await h.api('/ws/dashboard', 401, { headers: { Upgrade: 'websocket' } });
+    await h.api('/api/auth/me', 429, { headers: admin });
+    console.log('ok: dedicated API token, shared edge limits, bounded login and private dashboard');
+  } finally { await h.dispose(); }
+}
+
+async function alertIntegrity() {
+  const h = await harness();
+  try {
+    const server = await h.create('single');
+    const read = async path => (await h.api('/api/' + path, 200, { headers: admin })).json();
+    const isOnline = async () => (await read('servers'))[0].online;
+    const p = await h.socket(server.token);
+    assert.equal(await isOnline(), false);
+    await h.hello(p);
+    p.ws.close(1000, 'done');
+    await poll(async () => !await isOnline(), 'Last agent disconnected');
+    await h.sql('UPDATE servers SET last_seen_ms=?', [Date.now() - 30_000]);
+    await h.alarm();
+    const delay = (await h.test('stats')).nextAlarm - Date.now();
+    assert.ok(delay > 0 && delay <= 31_000);
+    await h.sql('UPDATE servers SET last_seen_ms=?', [Date.now() - 90_000]);
+    const q = await h.socket(server.token);
+    await h.hello(q);
+    const kinds = async () => (await read('alerts/events')).map(e => e.kind);
+    assert.deepEqual(await kinds(), ['resolved', 'firing'], 'Late alarm cannot erase an outage');
+    q.ws.close(1000, 'done');
+    await poll(async () => !await isOnline(), 'Disconnected again');
+    await h.sql('UPDATE servers SET last_seen_ms=?', [Date.now() - 90_000]);
+    await h.alarm();
+    const r = await h.socket(server.token);
+    assert.equal(await isOnline(), false);
+    assert.equal((await read('alerts/active'))[0].metric, 'offline');
+    await h.hello(r);
+    assert.deepEqual(await read('alerts/active'), []);
+    const frame = { type: 'metrics', seq: 1, ts_ms: Date.now(), cpu_pct: 20, mem_used: 1,
+      mem_total: 100, swap_used: 0, swap_total: 0, disk_used: 95, disk_total: 100, net_rx_bps: 0,
+      net_tx_bps: 0, load1: 0, load5: 0, load15: 0, uptime_s: 1, process_count: 1 };
+    for (const sql of ['INSERT INTO alert_events', 'INSERT INTO notification_queue']) {
+      await h.test('faults', { sql });
+      await h.send(r, frame);
+      assert.deepEqual(await read('alerts/active'), []);
+      assert.equal((await kinds()).length, 4);
+    }
+    await h.send(r, frame);
+    assert.equal((await read('alerts/active'))[0].metric, 'disk');
+    assert.equal((await kinds()).length, 5);
+    await h.api('/api/alerts/rules', 400, { method: 'POST', headers: admin, body: {
+      name: 'overlap', server_id: null, metric: 'cpu', op: 'gt', threshold: 15,
+      recover_threshold: 25, duration_s: 0, enabled: true,
+    } });
+    assert.equal((await h.send(r, frame)).rowsWritten, 0);
+    console.log('ok: last-agent deadlines, Hello gating, alert rollback and non-overlapping recovery');
+  } finally { await h.dispose(); }
+}
+
+async function boundedRemoval() {
+  const h = await harness();
+  try {
+    await h.create('removed');
+    await h.sql(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<200)
+      INSERT INTO metrics_1m(server_id, ts_ms) SELECT 'removed', x FROM n`);
+    const count = async () => (await h.sql('SELECT COUNT(*) AS n FROM metrics_1m'))[0].n;
+    const remove = code => h.api('/api/servers/removed', code, { method: 'DELETE', headers: admin });
+    await h.test('faults', { sql: 'DELETE FROM servers' });
+    await remove(500);
+    assert.equal(await count(), 200);
+    await remove(204);
+    assert.equal(await count(), 72);
+    await h.api('/api/servers/removed/history', 404, { headers: admin });
+    await h.api('/api/servers', 409, { method: 'POST', headers: admin, body: { id: 'removed', name: 'new' } });
+    await h.test('recreate');
+    await h.alarm();
+    assert.equal(await count(), 0);
+    await h.create('removed');
+    console.log('ok: deletion rollback, bounded purge and safe ID reuse');
+  } finally { await h.dispose(); }
+}
+
+const scenarios = [historyBudget, authBoundaries, alertIntegrity, boundedRemoval, sessionRotation, rollupRetries, welcomeValidation, updateAuthorization, updateValidation,
   updateLifecycle, updateCapabilities, updateTimeouts];
 const selected = new Set(process.argv.slice(2));
 for (const name of selected) assert.ok(scenarios.some(scenario => scenario.name === name), `Unknown scenario: ${name}`);
