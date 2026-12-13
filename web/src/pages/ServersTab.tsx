@@ -153,7 +153,7 @@ function olderThan(current: string | null, target: string): boolean {
 
 const UPDATE_ERRORS: Record<UpdateError, string> = {
   disabled: "主机未启用升级",
-  repo_mismatch: "主机固定的发布仓库与面板不一致，需在主机上用 --repo 重新安装一次（见 docs/agent-updates.md）",
+  repo_mismatch: "上次升级时发布仓库不一致，迁移仓库需同时指定 --repo 和 --update-public-key（见 docs/agent-updates.md）",
   insecure_transport: "仅 wss:// 连接支持升级",
   invalid_version: "版本号无效",
   downgrade: "不支持降级",
@@ -163,11 +163,16 @@ const UPDATE_ERRORS: Record<UpdateError, string> = {
   unsupported: "主机未安装签名升级组件，请在主机上重新运行安装命令",
 };
 
-function updateNote(job: AgentUpdateStatus): { text: string; tone: "busy" | "error" } | null {
+function updateNote(job: AgentUpdateStatus, agentVersion: string | null): { text: string; tone: "busy" | "error" } | null {
   if (job.state === "queued") return { text: `等待升级到 ${job.version}`, tone: "busy" };
   if (job.state === "accepted") return { text: `正在升级到 ${job.version}`, tone: "busy" };
-  if (job.state === "failed" || job.state === "unsupported")
+  if (job.state === "failed" || job.state === "unsupported") {
+    // A manual upgrade leaves the last panel job unchanged.
+    const current = versionKey(agentVersion);
+    const target = versionKey(job.version);
+    if (current && target && current >= target) return null;
     return { text: UPDATE_ERRORS[job.error ?? "unsupported"], tone: "error" };
+  }
   return null;
 }
 
@@ -295,7 +300,7 @@ export function ServersTab({ config }: { config: AppConfig | null }) {
                         v{s.agent_version}
                       </Badge>
                     )}
-                    <UpdateHint job={jobs.get(s.id)} />
+                    <UpdateHint job={jobs.get(s.id)} agentVersion={s.agent_version} />
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
@@ -376,8 +381,8 @@ export function ServersTab({ config }: { config: AppConfig | null }) {
   );
 }
 
-function UpdateHint({ job }: { job: AgentUpdateStatus | undefined }) {
-  const note = job && updateNote(job);
+function UpdateHint({ job, agentVersion }: { job: AgentUpdateStatus | undefined; agentVersion: string | null }) {
+  const note = job && updateNote(job, agentVersion);
   if (!note) return null;
   return (
     <span className={cn("inline-flex min-w-0 items-center gap-1", note.tone === "error" ? "text-destructive" : "text-foreground")}>

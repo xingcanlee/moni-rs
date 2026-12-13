@@ -135,29 +135,42 @@ try {
     await page.waitForSelector('input[type="password"]');
   });
 
-  await step("published target, job removal, history refresh and keyboard navigation", async () => {
+  await step("published target, manual upgrade, job removal, history refresh and keyboard navigation", async () => {
     const servers = ["a", "b"].map((id) => ({
       id, name: "server-" + id, online: false, agent_version: "0.1.0", country: null,
       host: null, metrics: null, alerts_firing: 0, last_seen_ms: null, created_ms: 0,
       traffic_month: { rx_bytes: 0, tx_bytes: 0, since_ms: 0 },
     }));
     let polls = 0;
+    let dashboard;
+    const failed = { server_id: "b", version: "v0.1.4", state: "failed", error: "repo_mismatch" };
     await page.clock.install();
     await page.route("**/api/auth/me", (r) => r.fulfill({ json: { authenticated: true } }));
     await page.route("**/api/config", (r) => r.fulfill({ json: {
       version: "0.3.0", agent_release_repo: "test/project", agent_release_version: "v0.2.0",
     } }));
     await page.route("**/api/agent-updates", (r) => r.fulfill({ json:
-      ++polls === 1 ? [{ server_id: "a", version: "v0.2.0", state: "queued" }] : [],
+      ++polls === 1 ? [failed, { server_id: "a", version: "v0.2.0", state: "queued" }] : [failed],
     }));
     await page.route("**/history?range=24h", (r) =>
       r.fulfill({ json: { range: "24h", step_ms: 60_000, points: [] } }));
-    await page.routeWebSocket("**/ws/dashboard", (ws) =>
-      ws.send(JSON.stringify({ type: "snapshot", servers, alerts: [] })));
+    await page.routeWebSocket("**/ws/dashboard", (ws) => {
+      dashboard = ws;
+      ws.send(JSON.stringify({ type: "snapshot", servers, alerts: [] }));
+    });
     await page.reload();
     await page.getByText("等待升级到 v0.2.0").waitFor();
+    const serverB = page.locator("[data-server-row]", { hasText: "server-b" });
+    const mismatch = serverB.getByText(/仓库.*不一致/);
+    await mismatch.waitFor();
+    for (const agent_version of ["0.1.4", "0.1.10"]) {
+      dashboard.send(JSON.stringify({ type: "online", id: "b", agent_version, host: null }));
+      await serverB.getByText(`v${agent_version}`, { exact: true }).waitFor();
+      assert.equal(await mismatch.count(), 0, "Manual upgrade supersedes the failed job");
+    }
     await page.clock.fastForward(6000);
     await page.getByText("全部升级到 v0.2.0").waitFor();
+    assert.equal(await mismatch.count(), 0, "Refetching a failed job must not revive its warning");
     await page.clock.fastForward(12_000);
     assert.equal(polls, 2);
     await page.getByRole("link", { name: "server-a" }).click();
