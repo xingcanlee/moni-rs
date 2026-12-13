@@ -8,11 +8,14 @@ import { defineConfig } from "vite";
 // In dev, the Worker (wrangler dev) serves /api and /ws on :8787.
 const backend = process.env.MONI_BACKEND ?? "http://127.0.0.1:8787";
 
+function installerHash(file: string) {
+  return JSON.stringify(createHash("sha256").update(readFileSync(new URL(`../scripts/${file}`, import.meta.url))).digest("hex"));
+}
+
 export default defineConfig({
   define: {
-    "import.meta.env.INSTALLER_SHA256": JSON.stringify(
-      createHash("sha256").update(readFileSync(new URL("../scripts/install-agent.sh", import.meta.url))).digest("hex"),
-    ),
+    "import.meta.env.INSTALLER_SHA256": installerHash("install-agent.sh"),
+    "import.meta.env.OPENWRT_INSTALLER_SHA256": installerHash("install-openwrt.sh"),
   },
   plugins: [react(), tailwindcss()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },

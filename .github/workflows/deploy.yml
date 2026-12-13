@@ -100,6 +100,7 @@ jobs:
           tag=$(gh release view --json tagName,assets --jq '
             select((["moni-agent-linux-amd64","moni-agent-linux-arm64","SHA256SUMS","SHA256SUMS.sig","install-agent.sh","update-agent.sh","release-public.pem"] - [.assets[].name]) == []) | .tagName' || true)
           if [[ "$tag" =~ ^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]; then
+            scripts/stage-agent-assets.sh "$tag"
             echo "version=$tag" >> "$GITHUB_OUTPUT"
           else
             echo '::warning::未找到完整的 Agent 稳定发布，面板将隐藏升级按钮。'

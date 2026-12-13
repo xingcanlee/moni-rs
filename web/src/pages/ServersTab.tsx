@@ -9,6 +9,7 @@ import { Card } from "@/components/ui/card";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, errorText } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { useLive } from "@/lib/live";
@@ -17,6 +18,7 @@ import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
 import { FormActions, Toolbar } from "./SettingsForms";
 import installerUrl from "../../../scripts/install-agent.sh?url";
+import openWrtInstallerUrl from "../../../scripts/install-openwrt.sh?url";
 
 /* ---------------------------------------------------------------- servers */
 
@@ -34,8 +36,33 @@ function installCommand(config: AppConfig | null): string {
   ].join("\n");
 }
 
+function openWrtCommand(repo: string, version: string): string {
+  return [
+    "(set -eu",
+    "umask 077",
+    "f=$(mktemp)",
+    'trap \'rm -f "$f"\' EXIT',
+    `base='${location.origin}'`,
+    `(ulimit -f 256; wget -T 30 -O - "$base${openWrtInstallerUrl}" > "$f")`,
+    `sha=${import.meta.env.OPENWRT_INSTALLER_SHA256}`,
+    'echo "$sha  $f" | sha256sum -c -',
+    `sh "$f" --server 'wss://${location.host}/ws/agent' --repo '${repo}' --version '${version}' --token-stdin)`,
+  ].join("\n");
+}
+
+function InstallCommand({ command }: { command: string }) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between">
+        <span className="text-sm font-medium">安装命令（运行后按提示粘贴 Token）</span>
+        <CopyButton text={command} />
+      </div>
+      <pre className="rounded-xl bg-[#1b1a19] p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-[#f4f3ee] sm:p-4">{command}</pre>
+    </div>
+  );
+}
+
 function TokenReveal({ config, token }: { config: AppConfig | null; token: string }) {
-  const cmd = installCommand(config);
   return (
     <div className="space-y-4">
       <p className="flex items-center gap-2 rounded-lg bg-[color-mix(in_oklab,var(--status-warning)_14%,transparent)] px-3 py-2 text-sm">
@@ -51,16 +78,32 @@ function TokenReveal({ config, token }: { config: AppConfig | null; token: strin
           {token}
         </code>
       </div>
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between">
-          <span className="text-sm font-medium">安装命令（运行后按提示粘贴 Token）</span>
-          <CopyButton text={cmd} />
-        </div>
-        <pre className="rounded-xl bg-[#1b1a19] p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-[#f4f3ee] sm:p-4">{cmd}</pre>
-      </div>
-      {!config?.agent_release_repo && (
-        <p className="text-xs text-muted-foreground">未配置 AGENT_RELEASE_REPO，请把命令中的 OWNER 替换为你的 GitHub 仓库。</p>
-      )}
+      <Tabs defaultValue="linux">
+        <TabsList aria-label="安装平台" className="w-full bg-muted">
+          <TabsTrigger value="linux" className="text-xs">Linux (systemd)</TabsTrigger>
+          <TabsTrigger value="openwrt" className="text-xs">OpenWrt / ImmortalWrt</TabsTrigger>
+        </TabsList>
+        <TabsContent value="linux" className="space-y-2">
+          <InstallCommand command={installCommand(config)} />
+          {!config?.agent_release_repo && (
+            <p className="text-xs text-muted-foreground">未配置 AGENT_RELEASE_REPO，请把命令中的 OWNER 替换为你的 GitHub 仓库。</p>
+          )}
+        </TabsContent>
+        <TabsContent value="openwrt" className="space-y-2">
+          {location.protocol !== "https:" ? (
+            <p>请通过 HTTPS 打开面板，获取路由器安装命令。</p>
+          ) : !config?.agent_release_repo || !config.agent_release_version ? (
+            <p>请先配置发布仓库并部署已签名的 Agent 稳定版。</p>
+          ) : (
+            <>
+              <p className="text-xs text-muted-foreground">
+                在 x86_64 或 ARM64 路由器上以 root 执行。缺少 OpenSSL 时会安装 openssl-util。由 procd 管理，后续需手动升级。
+              </p>
+              <InstallCommand command={openWrtCommand(config.agent_release_repo, config.agent_release_version)} />
+            </>
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }
@@ -160,7 +203,7 @@ const UPDATE_ERRORS: Record<UpdateError, string> = {
   busy: "主机正在执行另一项升级",
   request_failed: "升级失败，主机已回退到原版本",
   timeout: "超时未完成，请查看主机 journalctl -u moni-agent-update",
-  unsupported: "主机未安装签名升级组件，请在主机上重新运行安装命令",
+  unsupported: "主机未启用远程升级。OpenWrt 请在路由器上用 /etc/moni/install.sh 手动升级。",
 };
 
 function updateNote(job: AgentUpdateStatus, agentVersion: string | null): { text: string; tone: "busy" | "error" } | null {

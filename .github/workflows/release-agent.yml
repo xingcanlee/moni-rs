@@ -35,6 +35,7 @@ jobs:
           cp target/x86_64-unknown-linux-musl/agent-release/moni-agent dist/moni-agent-linux-amd64
           cp target/aarch64-unknown-linux-musl/agent-release/moni-agent dist/moni-agent-linux-arm64
           cp scripts/install-agent.sh dist/
+          cp scripts/install-openwrt.sh dist/
           cp scripts/update-agent.sh dist/
           cp scripts/release-public.pem dist/
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
@@ -53,7 +54,7 @@ jobs:
           path: dist
       - name: Create checksum manifest
         run: |
-          (cd dist && sha256sum moni-agent-linux-amd64 moni-agent-linux-arm64 install-agent.sh update-agent.sh release-public.pem > SHA256SUMS)
+          (cd dist && sha256sum moni-agent-linux-amd64 moni-agent-linux-arm64 install-agent.sh install-openwrt.sh update-agent.sh release-public.pem > SHA256SUMS)
       - name: Sign checksum manifest
         env:
           AGENT_RELEASE_SIGNING_KEY: ${{ secrets.AGENT_RELEASE_SIGNING_KEY }}
@@ -70,8 +71,10 @@ jobs:
           openssl pkey -pubin -in "$public_file" -outform DER -out "$public_file.der"
           openssl pkey -pubin -in dist/release-public.pem -outform DER -out "$public_file.pinned.der"
           cmp -s "$public_file.der" "$public_file.pinned.der" || { echo 'Signing key does not match dist/release-public.pem'; exit 1; }
-          sed -n '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/p' dist/install-agent.sh > "$public_file.installer.pem"
-          cmp -s "$public_file.installer.pem" dist/release-public.pem || { echo 'Installer trust key does not match dist/release-public.pem'; exit 1; }
+          for installer in dist/install-agent.sh dist/install-openwrt.sh; do
+            sed -n '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/p' "$installer" > "$public_file.installer.pem"
+            cmp -s "$public_file.installer.pem" dist/release-public.pem || { echo 'Installer trust key does not match dist/release-public.pem'; exit 1; }
+          done
           openssl dgst -sha256 -sign "$key_file" -passin pass: -out dist/SHA256SUMS.sig dist/SHA256SUMS
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:

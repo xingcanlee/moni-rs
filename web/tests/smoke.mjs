@@ -4,6 +4,7 @@
 // Uses the Playwright-managed Chromium (`pnpm exec playwright-core install chromium`) unless
 // CHROME_PATH points at another Chromium build.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chromium } from "playwright-core";
 
 const base = process.env.MONI_BASE ?? "http://127.0.0.1:8787";
@@ -37,6 +38,10 @@ async function checkInstallCommand() {
   const command = await dialog().locator("pre").innerText();
   assert.ok(!command.includes(token) && command.includes("--token-stdin"));
   assert.ok(command.includes("sha256sum -c") && !command.includes("| sudo"));
+  if (base.startsWith("http:")) {
+    await dialog().getByRole("tab", { name: /OpenWrt/ }).click();
+    await dialog().getByText(/请通过 HTTPS/).waitFor();
+  }
 }
 
 const step = async (label, fn) => {
@@ -133,6 +138,40 @@ try {
     await other.close();
     await page.goto(`${base}/#/settings/servers`);
     await page.waitForSelector('input[type="password"]');
+  });
+
+  await step("OpenWrt installation on a phone over HTTPS", async () => {
+    const mobile = await browser.newPage({ viewport: { width: 375, height: 812 } });
+    const token = "mn_router_" + "x".repeat(43);
+    const fixtures = {
+      "/api/public": { enabled: false, appearance: { theme: "clay", mode: "system", locked: false } },
+      "/api/auth/me": { authenticated: true },
+      "/api/config": { version: "0.3.0", agent_release_repo: "example/project", agent_release_version: "v0.1.4" },
+      "/api/agent-updates": [],
+      "/api/servers": { server: { name: "router" }, token },
+    };
+    await mobile.route("https://panel.test/**", async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.startsWith("/api/")) return route.fulfill({ json: fixtures[path] });
+      return route.fulfill({ response: await route.fetch({ url: base + path }) });
+    });
+    await mobile.routeWebSocket("**/ws/dashboard", (ws) =>
+      ws.send(JSON.stringify({ type: "snapshot", servers: [], alerts: [] })));
+    await mobile.goto("https://panel.test/#/settings/servers");
+    await mobile.getByText("添加服务器").click();
+    await mobile.locator("#server-name").fill("router");
+    await mobile.locator('button[type="submit"]').click();
+    await mobile.getByRole("tab", { name: /OpenWrt/ }).click();
+    const command = await mobile.locator("pre").filter({ hasText: "wget" }).textContent();
+    assert.ok(!command.includes(token) && !/curl|sudo|\|\s*sh\b/.test(command));
+    assert.ok(command.includes("--server 'wss://panel.test/ws/agent' --repo 'example/project' --version 'v0.1.4' --token-stdin"));
+    const asset = command.match(/\/assets\/install-openwrt-[\w-]+\.sh/)[0];
+    const file = await mobile.request.get(base + asset);
+    assert.ok(file.ok());
+    assert.ok(command.includes("sha=" + createHash("sha256").update(await file.body()).digest("hex")));
+    assert.ok(command.indexOf("sha256sum -c -") >= 0 && command.indexOf("sha256sum -c -") < command.indexOf('sh "$f"'));
+    await mobile.getByText("我已保存").click();
+    await mobile.close();
   });
 
   await step("published target, manual upgrade, job removal, history refresh and keyboard navigation", async () => {

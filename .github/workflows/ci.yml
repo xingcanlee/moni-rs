@@ -55,6 +55,7 @@ jobs:
       - run: sh -n scripts/install-agent.sh
       - run: sh -n scripts/update-agent.sh
       - run: python3 scripts/test-install-agent.py
+      - run: python3 scripts/test-install-openwrt.py
       - run: python3 scripts/test-update-agent.py
 
   deploy:

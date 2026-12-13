@@ -4,7 +4,7 @@
 
 ## 发布设置
 
-使用 RSA 3072 位或以上密钥。私钥放在 GitHub Actions Secret `AGENT_RELEASE_SIGNING_KEY`，公钥提交为 `scripts/release-public.pem`，同时内置于 `scripts/install-agent.sh`。首次安装信任管理员从可信渠道取得的安装脚本，由脚本自动固定公钥到主机；后续安装和更新复用本机固定公钥，不从待验证的 Release 下载新的信任根。发布验签公钥与每台服务器的连接 token 独立，新增节点或轮换 token 无需处理公钥。
+使用 RSA 3072 位或以上密钥。私钥放在 GitHub Actions Secret `AGENT_RELEASE_SIGNING_KEY`，公钥提交为 `scripts/release-public.pem`，同时内置于 `scripts/install-agent.sh` 和 `scripts/install-openwrt.sh`。首次安装信任管理员从可信渠道取得的安装脚本，由脚本自动固定公钥到主机。后续安装和更新复用本机固定公钥，不从待验证的 Release 下载新的信任根。发布验签公钥与每台服务器的连接 token 独立，新增节点或轮换 token 无需处理公钥。
 
 以下命令仅为维护者配置示例，私钥不得提交到仓库：
 
@@ -17,7 +17,28 @@ gh secret set AGENT_RELEASE_SIGNING_KEY < release-private.pem
 
 每次发布先更新 `workspace.package.version`，再创建完全对应的 `vX.Y.Z` tag。发布工作流使用独立 `agent-release` profile（`opt-level=z`、`panic=abort`、LTO、单 codegen unit，仍只 strip 原生 Agent）。Worker 的 release 配置及 wasm-bindgen 所需段不受影响。工作流生成包含两个架构程序、安装/更新脚本及公钥的 `SHA256SUMS`，比较私钥导出的公钥、仓库公钥和安装器内置公钥，再生成 `SHA256SUMS.sig`；缺少密钥或三者不匹配则不发布。
 
-## 启用
+## OpenWrt 和 ImmortalWrt（procd）
+
+在 HTTPS 面板添加服务器或轮换 Token，选择「OpenWrt / ImmortalWrt」。以 root 身份在路由器上粘贴整段命令，等待提示后输入该设备的 Token。支持 x86_64 和 aarch64，复用 Linux 的静态 musl 程序。无需 sudo、curl 或 systemd。固件需有支持 HTTPS 的 wget、可信 CA、sha256sum 和足够的可写空间。缺少 OpenSSL 时安装器会通过 apk 或 opkg 安装 openssl-util。
+
+部署工作流调用 `scripts/stage-agent-assets.sh`，用仓库公钥验签并核对两个程序的 SHA-256，再将程序、清单和签名放到面板同域的 `/agent/vX.Y.Z/` 静态目录。仅保留本次部署选定的版本。安装命令先校验脚本，路由器再用首次安装时固定的公钥独立验签，核对程序摘要和版本。仅在下载失败时尝试固定 GitHub 仓库。验签或校验失败会终止安装，保留原程序。使用 Cloudflare Access 时需确保路由器可以读取安装脚本和这些公开发布文件。
+
+安装器将程序写入 `/usr/bin/moni-agent`，启用 `/etc/init.d/moni-agent` 开机启动和异常重启。监控进程以 moni 身份读取 `/etc/moni/token` 和 `/etc/moni/server`，地区由面板按连接来源识别。用以下命令检查运行状态和连接日志。
+
+```sh
+/etc/init.d/moni-agent status
+logread -e moni-agent
+```
+
+WRT 只支持本机手动升级，未启用面板远程升级、定时更新或健康检查回滚。升级时将下面的版本号改为目标稳定版，安装器会保留地址和 Token，拒绝降级。附加 `--token-stdin` 可更换 Token。
+
+```sh
+sh /etc/moni/install.sh --version v0.1.4
+```
+
+如需卸载，执行 `sh /etc/moni/install.sh --uninstall`。这会移除服务、程序、Token 和安装器管理的配置，保留系统账号及依赖包。
+
+## Linux（systemd）
 
 请从可信的 HTTPS 看板复制安装命令。看板构建时将仓库安装脚本作为静态资源打包，同时嵌入脚本的 SHA-256。命令先在普通用户下下载并校验脚本，再使用 sudo 运行。校验值依赖看板本身的可信性。按提示粘贴 Token，交互式输入会关闭终端回显。发布后再次部署看板，升级按钮才会使用新发布的版本。
 
